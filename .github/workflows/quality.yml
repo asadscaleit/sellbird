@@ -1,0 +1,73 @@
+# Static checks and dependency hygiene. No secrets, no credentials, no network
+# services of ours: pip-audit sends package names and versions to the public
+# PyPI advisory API, nothing from this repository's data.
+name: quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Advisories are published without any change to this repository.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    name: Ruff (syntax, pyflakes, bandit rules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "ruff==0.17.6"
+      - run: ruff check .
+
+  pip-audit:
+    name: pip-audit (locked dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "pip-audit==2.10.1"
+      - name: Runtime dependencies
+        run: pip-audit -r requirements.lock --no-deps --disable-pip
+      - name: Development dependencies
+        run: pip-audit -r requirements-dev.lock --no-deps --disable-pip
+
+  lock-in-sync:
+    name: Lock files match pyproject.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "uv==0.9.7"
+      - name: Recompile and compare
+        run: |
+          cp requirements.lock /tmp/runtime.before
+          cp requirements-dev.lock /tmp/dev.before
+          uv pip compile pyproject.toml --universal --python-version 3.11 --generate-hashes -q -o requirements.lock
+          uv pip compile pyproject.toml --extra dev --universal --python-version 3.11 --generate-hashes -q -o requirements-dev.lock
+          diff -u /tmp/runtime.before requirements.lock
+          diff -u /tmp/dev.before requirements-dev.lock
+
+  tests-from-lock:
+    name: Tests on the locked versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install exactly what the lock says
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --no-deps -e .
+      - run: python -m pytest -q

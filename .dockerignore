@@ -3,6 +3,7 @@
 **
 !Dockerfile
 !requirements.txt
+!requirements.lock
 !sellbird.yaml
 !sellbird/
 !sellbird/**
