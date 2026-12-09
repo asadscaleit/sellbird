@@ -1,0 +1,37 @@
+# TEMPORARY. Runs once, on security-hardening only, and is deleted right afterwards.
+# It moves the files that were uploaded inside "sellbird-security-hardening-files/"
+# to their real paths using git itself, so every file keeps its exact bytes.
+# No repository secrets are used; the only credential is the automatic per-run token.
+name: fix-layout
+
+on:
+  push:
+    branches: [security-hardening]
+    paths: [".github/workflows/fix-layout.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    if: github.ref == 'refs/heads/security-hardening'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: security-hardening
+      - name: Move the files and remove the wrapper folder
+        run: |
+          set -euo pipefail
+          W=sellbird-security-hardening-files
+          test -d "$W"
+          echo "files in the wrapper: $(find "$W" -type f | wc -l)"
+          cp -a "$W"/. .
+          git rm -r -q "$W"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short | wc -l
+          git commit -q -m "Move uploaded files to their real paths and remove the wrapper folder"
+          git push origin HEAD:security-hardening
