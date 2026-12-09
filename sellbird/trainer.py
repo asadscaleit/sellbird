@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from sellbird.brain import Brain
 from sellbird.config import BrainConfig, load_brain_config
 from sellbird.public_http import UnsafeURLError, public_http_client
+from sellbird.robots import Fetched, RobotsPolicy, default_user_agent
 from sellbird.state import StateManager
 
 logger = logging.getLogger("sellbird.trainer")
@@ -211,9 +212,18 @@ class FallbackCrawler:
     # Set when a page was refused for pointing at a local or private address.
     blocked = False
 
+    def __init__(self, crawl=None):
+        # sellbird.yaml `crawl:` (CrawlConfig); None means its defaults.
+        from sellbird.config import CrawlConfig
+        self.crawl_config = crawl if crawl is not None else CrawlConfig()
+        # Pages left alone because the site's robots.txt disallows them for Sellbird.
+        self.robots_skipped: list[str] = []
+
     async def crawl(self, base_url: str, max_pages: int = 100) -> dict[str, str]:
-        """Recursively crawl a website by following internal links."""
+        """Recursively crawl a website by following internal links, skipping
+        what its robots.txt disallows for Sellbird."""
         self.blocked = False
+        self.robots_skipped = []
         pages: dict[str, str] = {}
         visited: set[str] = set()
         domain = urlparse(base_url).netloc
@@ -223,14 +233,20 @@ class FallbackCrawler:
 
         async with public_http_client(
             timeout=15,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                )
-            },
+            headers={"User-Agent": self.crawl_config.user_agent or default_user_agent()},
         ) as client:
+            async def robots_fetch(robots_url: str) -> Fetched:
+                try:
+                    resp = await client.get(robots_url)
+                except UnsafeURLError:
+                    self.blocked = True      # a local or private address: say why, as for a page
+                    return Fetched(None)
+                except (httpx.HTTPError, ValueError):
+                    return Fetched(None)
+                return Fetched(resp.status_code, resp.text if resp.status_code == 200 else "")
+
+            robots = RobotsPolicy(robots_fetch, enabled=self.crawl_config.respect_robots,
+                                  max_crawl_delay=self.crawl_config.max_crawl_delay)
             while queue and len(pages) < max_pages:
                 url = queue.pop(0)
 
@@ -239,6 +255,10 @@ class FallbackCrawler:
                 if clean_url in visited:
                     continue
                 visited.add(clean_url)
+
+                if not await robots.permit(url):
+                    self.robots_skipped.append(url)
+                    continue
 
                 # Fetch the page
                 html, text = await self._fetch_page(client, url)
@@ -257,6 +277,9 @@ class FallbackCrawler:
                             queue.append(link)
 
         print()  # newline after progress
+        if self.robots_skipped:
+            print(f"      Left {len(self.robots_skipped)} page(s) alone: the site's robots.txt "
+                  "disallows them for Sellbird.")
         return pages
 
     async def _fetch_page(
@@ -488,7 +511,7 @@ class Trainer:
 
         logger.info(f"Training Sellbird on {base_url}...")
         print(f"\n{'='*60}")
-        print(f"  Sellbird Training Mode")
+        print("  Sellbird Training Mode")
         print(f"  Learning from: {base_url}")
         print(f"{'='*60}\n")
 
@@ -571,7 +594,7 @@ class Trainer:
             await self._generate_battle_cards(product_info, competitive_intel)
 
         print(f"\n{'='*60}")
-        print(f"  Training complete!")
+        print("  Training complete!")
         print(f"{'='*60}")
         print(f"\n  Product:      {config['product']['name']}")
         print(f"  Company:      {config['persona']['company']}")
@@ -586,18 +609,18 @@ class Trainer:
             print("  to work it out with you, or open the dashboard's Your company tab.")
             if offer.get("entry_ideas"):
                 print("  Ideas to start from: " + "; ".join(offer["entry_ideas"]))
-        print(f"\n  Files generated:")
+        print("\n  Files generated:")
         print(f"    - {config_path}")
-        print(f"    - skills/product_knowledge.md")
+        print("    - skills/product_knowledge.md")
         if competitive_intel.get("competitors"):
-            print(f"    - skills/competitive_intel.md")
+            print("    - skills/competitive_intel.md")
         if config["persona"].get("email") == guessed_email:
             print(f"\n  Review {config_path} and adjust as needed — especially the")
-            print(f"  persona name/email, which I guessed from your domain.")
+            print("  persona name/email, which I guessed from your domain.")
         else:
             print(f"\n  Review {config_path} and adjust as needed. Emails still go out as")
             print(f"  {config['persona'].get('name', '')} <{config['persona']['email']}>.")
-        print(f"  Then run: sellbird run\n")
+        print("  Then run: sellbird run\n")
 
         return config
 
@@ -901,7 +924,7 @@ Do NOT pursue prospects who:
 
         skills_path = PROJECT_ROOT / "skills" / "product_knowledge.md"
         skills_path.write_text(knowledge, encoding="utf-8")
-        print(f"      Generated: skills/product_knowledge.md")
+        print("      Generated: skills/product_knowledge.md")
 
     async def _generate_battle_cards(self, product_info: dict, competitive_intel: dict):
         """Generate competitive battle cards as a skill file."""
@@ -949,7 +972,7 @@ What prospects do instead of buying a solution like ours:
 
         skills_path = PROJECT_ROOT / "skills" / "competitive_intel.md"
         skills_path.write_text(cards, encoding="utf-8")
-        print(f"      Generated: skills/competitive_intel.md")
+        print("      Generated: skills/competitive_intel.md")
 
     def _build_config(
         self,

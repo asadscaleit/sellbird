@@ -40,9 +40,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# pytest 9.0.3 fixes GHSA-6w46-j5rx-g56g (predictable /tmp/pytest-of-<user>
+# directory); earlier versions through 9.0.2 are affected.
 dev = [
-    "pytest>=8.0,<9",
-    "pytest-asyncio>=0.23,<1",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=1.0,<2",
 ]
 
 [project.urls]
@@ -67,3 +69,34 @@ data-files = {"share/sellbird" = ["sellbird.yaml", ".env.example"], "share/sellb
 # are vendored so a local tool renders correctly with the network off.
 [tool.setuptools.package-data]
 sellbird = ["web/*", "web/fonts/*"]
+
+# ── Code quality ──
+# CI runs `ruff check .` (see .github/workflows/quality.yml). The rules are
+# deliberately few: syntax errors, pyflakes (unused and undefined names) and
+# flake8-bandit's security checks (eval, pickle, shell=True, verify=False,
+# unsafe YAML, weak hashes, ...). Formatting is not enforced.
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["data"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "S"]
+ignore = [
+    "S608",  # f-string SQL: reviewed, the interpolated parts are internal table/column names; values are bound
+    "S311",  # random: send-time jitter and picking a user-agent, never a secret
+    "S110",  # try/except/pass: best-effort cleanup paths
+    "S603",  # subprocess with an argument list, never through a shell: reviewed
+    "S607",  # subprocess by bare name (claude, codex, security): resolved from PATH on purpose
+    "S105",  # constants named *token*/*secret*: names and URLs, not secrets
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixtures are imported by name and then redefined as test arguments (F811);
+# tests also assert, use fake secrets and keep helper imports.
+"tests/**" = ["F811", "F401", "F841", "S"]
+"scripts/**" = ["S"]
+
+[tool.pytest.ini_options]
+# pytest-asyncio 1.x asks for this to be explicit; "function" is its future default.
+asyncio_default_fixture_loop_scope = "function"

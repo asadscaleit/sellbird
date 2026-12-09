@@ -133,7 +133,10 @@ class Harness:
         brain = {"provider": provider}
         if model:
             brain["model"] = model
-        self.config = SellbirdConfig(**BASE, brain=brain)
+        # Cold email is held until a postal address is set (CAN-SPAM), so a harness that
+        # sends cold email has one.
+        self.config = SellbirdConfig(**BASE, brain=brain,
+                                     compliance={"postal_address": "Acme Co, 100 Main St, Austin, TX 78701"})
 
     async def run_cycles(self, n=1, between=None):
         """Run one heartbeat (one Sellbird process) for ``n`` cycles.

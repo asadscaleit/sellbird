@@ -109,6 +109,23 @@ usage:
     end: "07:00"
     timezone: "America/New_York"
 
+# How Sellbird reads the websites of the businesses it researches. It reads a
+# company's own public pages (home, team, about, careers) and, by default, only
+# the ones that site's robots.txt allows for Sellbird, waiting out any Crawl-delay.
+# It identifies itself as "Sellbird/<version>", not as a browser. A page that is
+# left alone is logged, so a site Sellbird skipped doesn't read as an empty one.
+crawl:
+  respect_robots: true      # false reads pages sites asked automated readers to leave alone: on you
+  user_agent: ""            # blank = "Sellbird/<version> (open-source sales agent; +<project url>)"
+  max_crawl_delay: 10       # seconds: the longest Crawl-delay honoured, so one site can't stall a run
+
+# Finding web pages for a search goes through a search API: a free TinyFish key
+# (TINYFISH_API_KEY) or a Serper key (SERPER_API_KEY), in .env. Reading the result
+# pages of DuckDuckGo, Bing and Google is off, because those engines' terms forbid
+# automated queries; true brings the old last-resort fallback back, on you.
+scout:
+  allow_html_search_fallback: false
+
 # Optional: check each new recipient with Precleared (precleared.dev) before
 # the first cold email: may cold marketing email go to this address under the
 # rules of the recipient's country (UK PECR, US CAN-SPAM, Canada's CASL,
@@ -125,6 +142,15 @@ compliance:
   # postal address you receive mail at: a street address, PO box or virtual
   # mailbox. Until it's set, cold email still sends, with a warning.
   postal_address: ""
+  # Cold email waits for your review, with the reason shown in the Outbox, until
+  # the address above is set, instead of going out without it (replies never wait).
+  # false sends it anyway, with a warning, as before.
+  require_postal_address: true
+  # Adds a List-Unsubscribe header to cold email: a mailto back to the inbox it is
+  # sent from, which Gmail, Outlook and Apple Mail show as an Unsubscribe button.
+  # Sellbird reads that message as an opt-out. Inboxes that can't carry the header
+  # (Microsoft 365) send without it.
+  list_unsubscribe: true
   # Any wording works: Sellbird reads every reply for a request to stop.
   opt_out_line: "Not interested? Just let me know and I won't email you again."
   # Never email these, cold or in reply: competitors, your existing customers,

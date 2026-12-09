@@ -38,6 +38,7 @@ import httpx
 
 from sellbird.paths import PROJECT_ROOT
 from sellbird.workspace_home import current_home
+from sellbird.secure_files import tighten_permissions, write_private_file
 from sellbird.integrations.mail_provider import (
     InboundMessage,
     MailIdentity,
@@ -99,6 +100,7 @@ def _load_token() -> dict | None:
     token_file = current_home().m365_token_file
     try:
         if token_file.is_file():
+            tighten_permissions(token_file)  # a file an older version wrote may be open to others
             data = json.loads(token_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("refresh_token"):
                 return data
@@ -109,12 +111,8 @@ def _load_token() -> dict | None:
 
 def _save_token(data: dict):
     token_file = current_home().m365_token_file
-    token_file.parent.mkdir(parents=True, exist_ok=True)
-    token_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    try:
-        token_file.chmod(0o600)
-    except OSError:
-        pass
+    # Private from the moment it exists, replaced atomically (secure_files).
+    write_private_file(token_file, json.dumps(data, indent=2))
 
 
 def _token_url(tenant: str) -> str:

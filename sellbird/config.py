@@ -554,6 +554,16 @@ class ComplianceConfig(BaseModel):
     # send time, so it holds for an email a human already approved, and for
     # replies as well as cold mail — "never contact" means never.
     do_not_contact: list[str] = []
+    # Hold cold email for your review while postal_address is blank, instead of
+    # sending it with a warning: CAN-SPAM requires the address in every cold
+    # email. Replies are never held. Set false only if the law that applies to
+    # you doesn't need it.
+    require_postal_address: bool = True
+    # Add a List-Unsubscribe header to cold email (a mailto: back to the sending
+    # inbox, which Gmail, Outlook and Apple Mail show as an Unsubscribe button).
+    # Sellbird reads that message as an opt-out. Providers that can't carry
+    # custom headers (Microsoft Graph) send without it.
+    list_unsubscribe: bool = True
 
     @field_validator("postal_address", "opt_out_line", mode="before")
     @classmethod
@@ -619,6 +629,19 @@ def compliance_of(config) -> ComplianceConfig:
     return found if isinstance(found, ComplianceConfig) else ComplianceConfig()
 
 
+def cold_email_needs_postal_address(config) -> bool:
+    """True when cold email must wait because no postal address is set. A
+    config with no compliance section at all (hand-built) isn't judged."""
+    compliance = getattr(config, "compliance", None)
+    return (isinstance(compliance, ComplianceConfig) and compliance.require_postal_address
+            and not compliance.postal_address.strip())
+
+
+POSTAL_ADDRESS_HOLD = (
+    "your postal address isn't set (compliance.postal_address: a street address, PO box or "
+    "virtual mailbox). US law (CAN-SPAM) requires it in every cold email. Set it, then approve this again.")
+
+
 def compliance_footer_lines(config) -> list[str]:
     """The lines added under every cold email: address, then opt-out line."""
     compliance = compliance_of(config)
@@ -641,8 +664,10 @@ def compliance_notice(config) -> str:
         missing.append("a way to opt out (compliance.opt_out_line)")
     if not missing:
         return ""
+    held = cold_email_needs_postal_address(config)
     return (
-        "Cold emails will go out without " + " or ".join(missing) + ". US law "
+        ("Cold emails are held for your review until they have " if held
+         else "Cold emails will go out without ") + " or ".join(missing) + ". US law "
         "(CAN-SPAM) requires both in every cold email. Set them in sellbird.yaml "
         "(or sellbird.local.yaml if you trained Sellbird)."
     )
@@ -895,6 +920,37 @@ class MentionsConfig(BaseModel):
     max_per_search: int = Field(default=10, ge=1, le=50)
 
 
+class CrawlConfig(BaseModel):
+    """How Sellbird reads the websites of the businesses it researches
+    (sellbird.robots). It reads a company's own public pages, and by default only
+    the ones its robots.txt allows for Sellbird."""
+    # Skip pages a site's robots.txt disallows for Sellbird, and wait out its
+    # Crawl-delay. Turning this off is on you: it reads pages sites asked
+    # automated readers to leave alone.
+    respect_robots: bool = True
+    # What Sellbird calls itself to those sites. Blank is an honest
+    # "Sellbird/<version> (open-source sales agent; +<project url>)". A browser-like
+    # value here reads as someone else and is not recommended.
+    user_agent: str = Field(default="", max_length=300)
+    # The longest Crawl-delay honoured, in seconds, so one site can't stall a run.
+    max_crawl_delay: float = Field(default=10.0, ge=0, le=60)
+
+    @field_validator("user_agent", mode="before")
+    @classmethod
+    def _clean_agent(cls, value):
+        # One line, printable: it goes into a request header.
+        return re.sub(r"[^\x20-\x7e]", "", str(value or "")).strip()
+
+
+class ScoutConfig(BaseModel):
+    """How the Scout finds web pages for a search."""
+    # Searching goes through a search API (Serper, or TinyFish's free key). The
+    # last-resort fallback that reads DuckDuckGo's, Bing's and Google's own result
+    # pages is off: those engines' terms forbid automated queries. Turning it on
+    # is on you.
+    allow_html_search_fallback: bool = False
+
+
 class WebhookConfig(BaseModel):
     """One address that hears about events (sellbird.events): a reply, a new
     lead, a booking, a stage change. Every request is signed with the secret
@@ -919,6 +975,8 @@ class SellbirdConfig(BaseModel):
     texting: TextingConfig = TextingConfig()
     inbound: InboundConfig = InboundConfig()
     mentions: MentionsConfig = MentionsConfig()
+    crawl: CrawlConfig = CrawlConfig()
+    scout: ScoutConfig = ScoutConfig()
     # The file it was loaded from, so a running Sellbird can re-read the
     # sending mode from that same file (refresh_sending_mode).
     _source_path: str | None = PrivateAttr(default=None)
@@ -945,6 +1003,8 @@ class EnvConfig(BaseModel):
     smtp_port: int = 587
     smtp_username: str = ""
     smtp_password: str = ""
+    # auto | starttls | ssl | none ("none" only for a server on localhost).
+    smtp_security: str = "auto"
     imap_host: str = ""
     imap_port: int = 993
     imap_username: str = ""
@@ -1090,6 +1150,7 @@ def load_env() -> EnvConfig:
         smtp_port=int(os.getenv("SMTP_PORT", "587").strip() or 587),
         smtp_username=os.getenv("SMTP_USERNAME", "").strip(),
         smtp_password=os.getenv("SMTP_PASSWORD", "").strip(),
+        smtp_security=(os.getenv("SMTP_SECURITY", "").strip().lower() or "auto"),
         imap_host=os.getenv("IMAP_HOST", "").strip(),
         imap_port=int(os.getenv("IMAP_PORT", "993").strip() or 993),
         imap_username=os.getenv("IMAP_USERNAME", "").strip(),

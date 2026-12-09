@@ -21,6 +21,7 @@ import re
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from sellbird.owner_only import OWNER_ONLY
 from sellbird.mailboxes import (
     HARD_MAX_INBOX_CAP, MAIN, ConnectRefused, MailboxStore, build_provider,
     check_provider_allows_inboxes, connect_oauth_mailbox, connect_smtp_mailbox, load_inboxes,
@@ -147,7 +148,7 @@ async def pause_inbox(mailbox_id: str, request: Request):
     return {"success": True, "paused": True, "address": row["address"]}
 
 
-@router.post("/api/inboxes/{mailbox_id}/resume")
+@router.post("/api/inboxes/{mailbox_id}/resume", dependencies=OWNER_ONLY)
 async def resume_inbox(mailbox_id: str):
     store = _store()
     await store.init_db()
@@ -160,7 +161,7 @@ async def resume_inbox(mailbox_id: str):
     return {"success": True}
 
 
-@router.post("/api/inboxes/{mailbox_id}/cap")
+@router.post("/api/inboxes/{mailbox_id}/cap", dependencies=OWNER_ONLY)
 async def set_inbox_cap(mailbox_id: str, request: Request):
     store = _store()
     await store.init_db()
@@ -179,7 +180,7 @@ async def set_inbox_cap(mailbox_id: str, request: Request):
     return {"success": True}
 
 
-@router.post("/api/inboxes/{mailbox_id}/name")
+@router.post("/api/inboxes/{mailbox_id}/name", dependencies=OWNER_ONLY)
 async def set_inbox_name(mailbox_id: str, request: Request):
     store = _store()
     await store.init_db()
@@ -193,7 +194,7 @@ async def set_inbox_name(mailbox_id: str, request: Request):
     return {"success": True}
 
 
-@router.post("/api/inboxes/{mailbox_id}/remove")
+@router.post("/api/inboxes/{mailbox_id}/remove", dependencies=OWNER_ONLY)
 async def remove_inbox(mailbox_id: str, request: Request):
     store = _store()
     await store.init_db()
@@ -208,7 +209,7 @@ async def remove_inbox(mailbox_id: str, request: Request):
     return {"success": True}
 
 
-@router.post("/api/campaigns/{campaign_id}/inboxes")
+@router.post("/api/campaigns/{campaign_id}/inboxes", dependencies=OWNER_ONLY)
 async def set_campaign_inboxes(campaign_id: str, request: Request):
     store = _store()
     await store.init_db()
@@ -369,7 +370,7 @@ def _connect_fields(body: dict) -> tuple[str, str, str]:
     return address.strip().lower(), name.strip(), warmup.strip()
 
 
-@router.post("/api/inboxes/main/connect")
+@router.post("/api/inboxes/main/connect", dependencies=OWNER_ONLY)
 async def connect_main_mailbox():
     """Sign the main mailbox in from the dashboard: the same browser sign-in
     as `sellbird gmail auth` / `sellbird microsoft auth`."""
@@ -392,7 +393,7 @@ async def connect_main_mailbox():
     return {"success": True, "started": True, "kind": provider}
 
 
-@router.post("/api/inboxes/connect/{kind}")
+@router.post("/api/inboxes/connect/{kind}", dependencies=OWNER_ONLY)
 async def connect_inbox(kind: str, request: Request):
     global _connect_task
     if kind not in ("gmail", "microsoft", "smtp"):
@@ -426,7 +427,9 @@ async def connect_status():
 
 
 async def _connect_smtp(body, address, name, warmup, config, env):
-    from sellbird.integrations.smtp_mail import SmtpSettings
+    from sellbird.integrations.smtp_mail import (
+        SECURITY_MODES, SmtpSecurityError, SmtpSettings, tls_options,
+    )
 
     password = body.get("password")
     host = body.get("smtp_host")
@@ -440,9 +443,17 @@ async def _connect_smtp(body, address, name, warmup, config, env):
         return _refuse("Enter the SMTP server's host name.")
     if any(isinstance(p, bool) or not isinstance(p, int) or not 1 <= p <= 65535 for p in ports):
         return _refuse("A port is a whole number from 1 to 65535.")
+    security = body.get("security") or "auto"
+    if not isinstance(security, str) or security.strip().lower() not in SECURITY_MODES:
+        return _refuse(f"Connection security is one of: {', '.join(SECURITY_MODES)}.")
+    try:
+        tls_options(ports[0], security, host.strip())
+    except SmtpSecurityError as e:
+        return _refuse(str(e))
     settings = SmtpSettings(host=host.strip(), username=username.strip() or address,
                             password=password, port=ports[0],
-                            imap_host=imap_host.strip(), imap_port=ports[1])
+                            imap_host=imap_host.strip(), imap_port=ports[1],
+                            security=security.strip().lower())
     store, secrets = _store(), _secrets()
     await store.init_db()
     try:
@@ -457,7 +468,7 @@ async def _connect_smtp(body, address, name, warmup, config, env):
     return {"success": True, "address": address, "test_ok": ok, "test_detail": detail}
 
 
-@router.post("/api/inboxes/{mailbox_id}/test")
+@router.post("/api/inboxes/{mailbox_id}/test", dependencies=OWNER_ONLY)
 async def test_inbox(mailbox_id: str):
     store = _store()
     await store.init_db()

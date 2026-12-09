@@ -32,7 +32,7 @@ import httpx
 API_BASE = "https://lynx-api.trulyinbox.com"
 # The referral link, used everywhere Sellbird points people at TrulyInbox.
 # It lives with every other recommended link, in sellbird.recommended.
-from sellbird.recommended import AFFILIATE_TAG  # noqa: E402
+from sellbird.recommended import AFFILIATE_TAG  # noqa: E402, F401  (re-exported: cli, deliverability)
 from sellbird.recommended import link as _recommended_link  # noqa: E402
 
 AFFILIATE_URL = _recommended_link("trulyinbox")

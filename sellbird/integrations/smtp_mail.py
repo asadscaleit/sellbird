@@ -8,6 +8,7 @@ a Google Workspace account with an app password, or self-hosted mail.
     SMTP_PORT=587         IMAP_PORT=993
     SMTP_USERNAME=        IMAP_USERNAME=   (defaults to SMTP_USERNAME)
     SMTP_PASSWORD=        IMAP_PASSWORD=   (defaults to SMTP_PASSWORD)
+    SMTP_SECURITY=auto    auto | starttls | ssl | none  (see tls_options)
 
 Sends as the configured persona (name + email). IMAP polling fetches
 UNSEEN inbox messages and marks them seen after retrieval.
@@ -17,7 +18,9 @@ import asyncio
 import email
 import email.policy
 import imaplib
+import ipaddress
 import logging
+import ssl
 from dataclasses import asdict, dataclass, field
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid, parseaddr
@@ -48,6 +51,59 @@ _DEFINITE_SMTP_ERRORS = (
     aiosmtplib.SMTPNotSupported, aiosmtplib.SMTPRecipientsRefused,
     aiosmtplib.SMTPSenderRefused, aiosmtplib.SMTPDataError,
 )
+
+
+SECURITY_MODES = ("auto", "starttls", "ssl", "none")
+IMAP_TIMEOUT_SECONDS = 30
+
+
+class SmtpSecurityError(ValueError):
+    """The SMTP transport security setting can't be honoured safely."""
+
+
+def _is_loopback_host(host: str) -> bool:
+    host = (host or "").strip().strip("[]").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def tls_options(port: int, security: str = "auto", host: str = "") -> dict:
+    """The aiosmtplib TLS keyword arguments for one SMTP server.
+
+    The mailbox password and every email cross this connection, so it is never
+    sent in the clear. ``auto`` (the default) uses implicit TLS on port 465 and
+    requires STARTTLS on every other port (587, 25, 2525, ...): a server that
+    doesn't offer it fails the send instead of getting the password in plain
+    text. aiosmtplib validates the server certificate in both modes.
+    ``none`` is accepted only for a loopback host (a local relay or test
+    server) and is refused for anything on a network.
+    """
+    mode = (security or "auto").strip().lower()
+    if mode not in SECURITY_MODES:
+        raise SmtpSecurityError(
+            f"SMTP_SECURITY must be one of {', '.join(SECURITY_MODES)}, not '{security}'.")
+    if mode == "auto":
+        mode = "ssl" if int(port) == 465 else "starttls"
+    if mode == "none":
+        if not _is_loopback_host(host):
+            raise SmtpSecurityError(
+                "SMTP_SECURITY=none sends your mailbox password and mail unencrypted, so it is "
+                "only allowed for a server on this machine (localhost). Use starttls or ssl.")
+        return {"start_tls": False, "use_tls": False}
+    if mode == "ssl":
+        return {"start_tls": False, "use_tls": True}
+    return {"start_tls": True, "use_tls": False}
+
+
+def _imap_connect(host: str, port: int) -> imaplib.IMAP4_SSL:
+    """IMAP over TLS with certificate and hostname checks. imaplib's own default
+    context does not verify the server's certificate."""
+    return imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(),
+                             timeout=IMAP_TIMEOUT_SECONDS)
 
 
 class ImapReadError(Exception):
@@ -83,6 +139,7 @@ class SmtpSettings:
     port: int = 587
     imap_host: str = ""
     imap_port: int = 993
+    security: str = "auto"
 
     def public(self) -> dict:
         data = asdict(self)
@@ -105,11 +162,13 @@ class SmtpImapProvider(MailProvider):
             self.imap_host = smtp.imap_host or smtp.host
             self.imap_port = int(smtp.imap_port or 993)
             self.imap_user, self.imap_pass = smtp.username, smtp.password
+            self.smtp_security = smtp.security or "auto"
             return
         self.smtp_host = getattr(env, "smtp_host", "")
         self.smtp_port = int(getattr(env, "smtp_port", 587) or 587)
         self.smtp_user = getattr(env, "smtp_username", "")
         self.smtp_pass = getattr(env, "smtp_password", "")
+        self.smtp_security = getattr(env, "smtp_security", "") or "auto"
         self.imap_host = getattr(env, "imap_host", "") or self.smtp_host
         self.imap_port = int(getattr(env, "imap_port", 993) or 993)
         self.imap_user = getattr(env, "imap_username", "") or self.smtp_user
@@ -146,15 +205,19 @@ class SmtpImapProvider(MailProvider):
         set_body(msg, body, sig)
 
         try:
+            tls = tls_options(self.smtp_port, self.smtp_security, self.smtp_host)
+        except SmtpSecurityError as e:
+            # Nothing was sent and nothing connected: a definite failure.
+            return SendResult(ok=False, error=str(e)[:300])
+        try:
             await aiosmtplib.send(
                 msg,
                 hostname=self.smtp_host,
                 port=self.smtp_port,
                 username=self.smtp_user,
                 password=self.smtp_pass,
-                start_tls=(self.smtp_port == 587),
-                use_tls=(self.smtp_port == 465),
                 timeout=30,
+                **tls,
             )
         except Exception as e:
             logger.error(f"SMTP send failed to {to_email}: {e}")
@@ -175,7 +238,7 @@ class SmtpImapProvider(MailProvider):
 
     def _fetch_unseen(self, limit: int) -> list[InboundMessage]:
         out: list[InboundMessage] = []
-        conn = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+        conn = _imap_connect(self.imap_host, self.imap_port)
         try:
             conn.login(self.imap_user, self.imap_pass)
             conn.select("INBOX")
@@ -241,9 +304,8 @@ class SmtpImapProvider(MailProvider):
         # SMTP handshake
         try:
             smtp = aiosmtplib.SMTP(
-                hostname=self.smtp_host, port=self.smtp_port,
-                start_tls=(self.smtp_port == 587),
-                use_tls=(self.smtp_port == 465), timeout=15,
+                hostname=self.smtp_host, port=self.smtp_port, timeout=15,
+                **tls_options(self.smtp_port, self.smtp_security, self.smtp_host),
             )
             await smtp.connect()
             await smtp.login(self.smtp_user, self.smtp_pass)
@@ -254,7 +316,7 @@ class SmtpImapProvider(MailProvider):
         loop = asyncio.get_event_loop()
 
         def _imap_check():
-            conn = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+            conn = _imap_connect(self.imap_host, self.imap_port)
             try:
                 conn.login(self.imap_user, self.imap_pass)
             finally:

@@ -10,13 +10,13 @@ import json
 import logging
 import random
 from datetime import date
-from pathlib import Path
 from typing import Optional
 from urllib.parse import quote_plus
 
 logger = logging.getLogger("sellbird.linkedin")
 
 from sellbird.paths import PROJECT_ROOT
+from sellbird.secure_files import tighten_permissions, write_private_file
 
 DATA_DIR = PROJECT_ROOT / "data"
 COOKIES_PATH = DATA_DIR / "linkedin_cookies.json"
@@ -66,8 +66,7 @@ class LinkedInAutomation:
 
     def _save_activity(self):
         try:
-            ACTIVITY_PATH.parent.mkdir(parents=True, exist_ok=True)
-            ACTIVITY_PATH.write_text(json.dumps(self._activity), encoding="utf-8")
+            write_private_file(ACTIVITY_PATH, json.dumps(self._activity))
         except OSError as e:
             logger.debug(f"Could not save LinkedIn activity log: {e}")
 
@@ -138,6 +137,7 @@ class LinkedInAutomation:
 
         # Load cookies if we have them (avoids re-login)
         if COOKIES_PATH.exists():
+            tighten_permissions(COOKIES_PATH)  # an older version wrote it with the umask's mode
             try:
                 cookies = json.loads(COOKIES_PATH.read_text(encoding="utf-8"))
                 if isinstance(cookies, list):
@@ -150,12 +150,8 @@ class LinkedInAutomation:
 
     def _save_cookies_sync(self, cookies: list):
         try:
-            COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-            COOKIES_PATH.write_text(json.dumps(cookies), encoding="utf-8")
-            try:
-                COOKIES_PATH.chmod(0o600)  # session cookies are credentials
-            except OSError:
-                pass
+            # Session cookies are credentials: private from creation, replaced atomically.
+            write_private_file(COOKIES_PATH, json.dumps(cookies))
         except OSError as e:
             logger.warning(f"Could not save LinkedIn cookies: {e}")
 

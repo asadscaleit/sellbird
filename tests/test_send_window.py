@@ -40,6 +40,8 @@ BASE = {
     "product": {"name": "P", "description": "D", "pricing": "$1", "key_benefits": [],
                 "objection_responses": {}},
     "icp": {"industries": [], "company_size": "", "titles": [], "geography": []},
+    # Cold email is held until a postal address is set (CAN-SPAM).
+    "compliance": {"postal_address": "Acme Co, 100 Main St, Austin, TX 78701"},
 }
 WINDOW = SendWindowConfig()  # 08:00 to 17:00, weekdays, recipient's zone
 WED_0200 = datetime(2026, 10, 21, 2, 0)  # a Wednesday, 02:00 UTC
@@ -597,6 +599,7 @@ async def test_precleared_country_wins_over_the_configured_prospect_country(stat
     provider = FakeProvider()
     sender = window_sender(state, provider, monkeypatch, operator_zone="Asia/Tokyo")
     monkeypatch.setattr(sender.config, "compliance", ComplianceConfig(
+        postal_address="Acme Co, 100 Main St, Austin, TX 78701",
         precleared={"prospect_country": "GB"}), raising=False)
     ok_de = {**OK_GB, "facts": {"recipient_country": "DE"}}
     sender.precleared = PreclearedClient(sender_country="GB", transport=precleared_mock(calls, ok_de))

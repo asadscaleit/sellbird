@@ -30,6 +30,15 @@ important boundaries are:
 - the Outbox holds that stop planted instructions in websites or replies from
   sending email nobody approved ([docs/approval-and-sending.md](docs/approval-and-sending.md)).
 
+- credential files (`.env`, Gmail and Microsoft tokens, LinkedIn cookies), which are created
+  owner-only and replaced atomically;
+- the mail connection: SMTP requires TLS and IMAP verifies the server's certificate;
+- the line between you and your agent: the agent's key, and a browser pane it opens, can read and
+  draft but can't approve, edit the Outbox, change keys or settings, or spend
+  ([docs/agent-app.md](docs/agent-app.md));
+- the supply chain: `requirements.lock` and `requirements-dev.lock` pin every package by hash, and CI
+  runs `pip-audit` on them weekly.
+
 A problem that needs code already running as your own user account is out of
 scope: that code can read `.env` and the database directly.
 

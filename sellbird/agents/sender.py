@@ -19,7 +19,8 @@ from datetime import datetime, timedelta, timezone
 
 from sellbird.brain import Brain
 from sellbird.config import (
-    SellbirdConfig, EnvConfig, cold_daily_cap, compliance_footer_lines, compliance_notice,
+    SellbirdConfig, EnvConfig, POSTAL_ADDRESS_HOLD, cold_daily_cap, cold_email_needs_postal_address,
+    compliance_footer_lines, compliance_notice,
     compliance_of, live_do_not_contact, operator_timezone, send_window_of,
 )
 from sellbird import extensions
@@ -752,6 +753,24 @@ class Sender:
             return body
         return body.rstrip() + "\n\n" + footer
 
+    def _with_list_unsubscribe(self, headers: list[tuple[str, str]], item: dict, provider) -> list[tuple[str, str]]:
+        """Cold email also carries a List-Unsubscribe header: a mailto back to the
+        inbox it is sent from, which Gmail, Outlook and Apple Mail show as an
+        Unsubscribe button. The Handler reads that message as an opt-out. Only
+        for inboxes that can carry custom headers (the others send without it,
+        and are never held for it), never for replies, and an extension's own
+        List-Unsubscribe is left alone."""
+        if item.get("kind") != "sequence" or not getattr(provider, "carries_headers", False):
+            return headers
+        if not getattr(compliance_of(self.config), "list_unsubscribe", True):
+            return headers
+        if any(name.lower() == "list-unsubscribe" for name, _ in headers):
+            return headers
+        address = (getattr(getattr(provider, "identity", None), "address", "") or "").strip()
+        if not EMAIL_RE.fullmatch(address):      # fullmatch: `$` would let a trailing newline through
+            return headers
+        return [*headers, ("List-Unsubscribe", f"<mailto:{address}?subject=unsubscribe>")]
+
     def _outgoing_body(self, item: dict) -> str:
         """The exact body that goes out: cold email gets the footer, replies don't."""
         if item["kind"] == "sequence":
@@ -859,6 +878,12 @@ class Sender:
                 f"{gate.reasons}"
             )
             return "failed", "gate: " + "; ".join(gate.reasons)[:300]
+        # Cold email needs the sender's postal address (CAN-SPAM). Until it is set
+        # the email waits for you in the Outbox, with the reason, instead of going
+        # out without it. Replies are not held. After the gate, so a do-not-contact
+        # or content failure is still what the email is stopped for.
+        if item["kind"] == "sequence" and cold_email_needs_postal_address(self.config):
+            return "pending_review", (HELD_FOR_REVIEW + POSTAL_ADDRESS_HOLD)[:300]
         if (item.get("approved_by") == "autopilot"
                 and getattr(self.config.channels.email, "require_approval", True)):
             # Autopilot approved it, and autopilot has since been turned off.
@@ -1168,6 +1193,7 @@ class Sender:
                 await self.state.update_outbox_item(item["id"], status="approved",
                                                     error=f"held: {e}"[:300])
                 continue
+            headers = self._with_list_unsubscribe(headers, item, provider)
             if headers and not getattr(provider, "carries_headers", False):
                 # Never send it without them: it waits for an inbox that can.
                 await self.state.update_outbox_item(item["id"], status="approved",

@@ -679,6 +679,13 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # ── v24: who made a logged dashboard call ──
+    # agent_requests held only calls made with the agent's token. A browser pane
+    # the agent opened is also driven by the agent, so its changes are logged
+    # too, with actor 'pane'. Existing rows are the agent's.
+    """
+    ALTER TABLE agent_requests ADD COLUMN actor TEXT NOT NULL DEFAULT 'agent';
+    """,
 ]
 
 # The deal on a person (set_deal) and the agent's request log.
@@ -1645,12 +1652,16 @@ class StateManager:
                 "phone_blocked": blocked[0]["reason"] if blocked else "",
                 "suppressed": await self.is_suppressed(person.get("email") or "") or ""}
 
-    async def log_agent_request(self, method: str, path: str, status: int) -> None:
-        """One line for a call made with the agent's token. The oldest lines
-        go once there are more than AGENT_LOG_KEEP."""
+    async def log_agent_request(self, method: str, path: str, status: int,
+                                actor: str = "agent") -> None:
+        """One line for a call made with the agent's token, or by a browser
+        pane the agent opened (actor 'pane'). The oldest lines go once there
+        are more than AGENT_LOG_KEEP."""
+        actor = actor if actor in ("agent", "pane") else "agent"
         async with self._connect() as db:
-            await db.execute("INSERT INTO agent_requests (method, path, status) VALUES (?, ?, ?)",
-                             (str(method)[:8], str(path)[:200], int(status)))
+            await db.execute(
+                "INSERT INTO agent_requests (method, path, status, actor) VALUES (?, ?, ?, ?)",
+                (str(method)[:8], str(path)[:200], int(status), actor))
             await db.execute(
                 "DELETE FROM agent_requests WHERE id <= (SELECT MAX(id) FROM agent_requests) - ?",
                 (AGENT_LOG_KEEP,))
@@ -1660,7 +1671,7 @@ class StateManager:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                    "SELECT method, path, status, created_at FROM agent_requests ORDER BY id DESC LIMIT ?",
+                    "SELECT method, path, status, actor, created_at FROM agent_requests ORDER BY id DESC LIMIT ?",
                     (int(limit),)) as cursor:
                 return [dict(r) for r in await cursor.fetchall()]
 

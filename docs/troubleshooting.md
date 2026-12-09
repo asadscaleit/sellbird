@@ -12,6 +12,18 @@
 
 **Claude headless mode fails** — `claude login`, and confirm the subscription is active. Test with `claude -p "say hi"`. In Docker, mount `~/.claude` into the container (writable: the CLI refreshes its login there). If the log says the Claude CLI "lacks --safe-mode" (or another flag), run `claude update` (in Docker, rebuild the image); Sellbird resumes on its own. If your Claude login depends on `env` or `apiKeyHelper` entries in your Claude settings files, set those variables in Sellbird's environment instead: Sellbird's calls don't read settings files. `sellbird status --check` confirms the CLI without sending a prompt.
 
+**"Sellbird couldn't read its database"** — Another program has `data/sellbird.db` open (a database browser holding a write lock is the usual cause), or the file is damaged. Close the other program and reload. Nothing was lost: before this message existed a failing database showed as an empty list. A damaged file: copy `data/sellbird.db` somewhere safe first, then run `sqlite3 data/sellbird.db "PRAGMA integrity_check"`.
+
+**An SMTP send fails with "STARTTLS" or "SMTP_SECURITY=none"** — Sellbird never sends the mailbox password unencrypted. Use the port your provider documents for TLS (587 with STARTTLS, or 465), or set `SMTP_SECURITY=ssl` / `starttls` to match the server. `SMTP_SECURITY=none` is only for a server on this machine.
+
+**Scout says "can't search the web: no search provider is set up"** — Add a free TinyFish key (`TINYFISH_API_KEY`) or a Serper key (`SERPER_API_KEY`) to `.env` and restart. Reading search-engine pages is off by default (`scout.allow_html_search_fallback`).
+
+**Cold emails wait with "your postal address isn't set"** — Set `compliance.postal_address` (a street address, PO box or virtual mailbox) in `sellbird.yaml` or `sellbird.local.yaml`, then approve them again.
+
+**A site was skipped: "its robots.txt disallows it for Sellbird"** — Sellbird respects robots.txt. The site asked automated readers to stay off those pages; use another source for that company or add the person by hand.
+
+**"Open your own Sellbird dashboard link to do this"** — You're in a browser pane your agent opened. Approving, editing the Outbox, keys and settings work only from your own dashboard link: run `sellbird dashboard --url` and open it in your own browser.
+
 **Dashboard says "locked"** — Open the link `sellbird dashboard` printed (or `sellbird dashboard --url`). If it says the token file can't be used, follow the message: usually delete `data/dashboard-token` and restart the dashboard. Visit it as `127.0.0.1` or `localhost`; other host names are refused.
 
 **Codex calls fail** — Read the log line; every Codex error says what to do. "Not logged in" or "expired or is due for renewal" → use Codex once or run `codex login` with ChatGPT. "Hasn't been verified with Sellbird" → install the supported Codex version named in the message. "Isolation could not be verified" → a Codex config layer outside your `~/.codex` (for example a managed or `/etc/codex` config) forces a tool, hook, MCP server, instructions or custom endpoint back on; Sellbird refuses to send prompts until it's gone. Model catalog errors → choose an available model ID from the catalog shown in the message, or leave `brain.model` blank to select a listed model. Sellbird never switches to Claude on its own.

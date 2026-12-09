@@ -479,6 +479,15 @@ def _opt_out_reason(their_text: str, own_words: str) -> dict | None:
     return None
 
 
+def _subject_opts_out(subject: str) -> bool:
+    """A message with no body whose subject is an opt-out ("unsubscribe", "stop"):
+    what a mail client sends for the Unsubscribe button of our List-Unsubscribe
+    header (a mailto with subject=unsubscribe and nothing else). A subject that
+    isn't one ("Re: hello") stays unread, as before."""
+    subject = (subject or "").strip()
+    return bool(subject) and _opt_out_reason(subject, subject) is not None
+
+
 MODEL_OPT_OUT = {"rule": "model", "matched": "",
                  "why": "No opt-out phrase matched; the model read the reply as a request to stop."}
 
@@ -764,6 +773,28 @@ class Handler:
             PREVIOUS_DEFAULT_OPT_OUT_LINE,
         ])
 
+    async def _unmatched_opt_out(self, from_email: str, text: str) -> None:
+        """Someone Sellbird has no prospect for asked to stop: a forwarding alias,
+        another account, or the Unsubscribe button of a mail client sending from an
+        address we never wrote to. We can't tell which prospect they are, so the
+        address they wrote from is never emailed, and the Activity log says who
+        asked, for you to match to the person if you can. Only the words they
+        wrote count, not an email quoted under them (it holds our own opt-out line)."""
+        try:
+            words = strip_quoted_reply(text) or text
+            reason = _opt_out_reason(words, words)
+            if not reason:
+                return
+            await self._suppress(from_email, "opted_out", "an opt-out from an address with no prospect")
+            await self.state.log_action("opt_out_unmatched", "handler", {
+                "from": from_email, "why": reason["why"],
+                "note": "No prospect has this address, so no sequence was stopped by name. "
+                        "If they are one of your prospects under another address, opt them out."})
+            logger.warning(f"Handler: {from_email} asked to stop but matches no prospect; "
+                           "that address will never be emailed.")
+        except Exception as e:            # never let this stop the reply loop
+            logger.warning(f"Handler: could not record an opt-out from {from_email!r}: {e}")
+
     async def _suppress(self, email: str, reason: str, source: str) -> None:
         """Suppress an address; a bad address or a database hiccup never stops
         the opt-out or bounce handling around it (the status already changed)."""
@@ -851,6 +882,7 @@ class Handler:
         prospect = await self.state.get_prospect_by_email(lead_email)
         if not prospect:
             logger.warning(f"Handler: No prospect found for {lead_email}")
+            await self._unmatched_opt_out(lead_email, reply_text)
             return
 
         # Their words, without what we sent them. The keyword checks below
@@ -1294,10 +1326,10 @@ class Handler:
                         and await self.state.get_prospect_by_email(msg.from_email) is None \
                         and await self._take_form_lead(msg, mailbox_id):
                     pass
-                elif msg.body.strip():
+                elif msg.body.strip() or _subject_opts_out(msg.subject):
                     await self._process_reply(
                         msg.from_email,
-                        msg.body.strip(),
+                        msg.body.strip() or msg.subject.strip(),
                         reply_uuid="",
                         reply_meta={
                             "thread_ref": msg.thread_ref,

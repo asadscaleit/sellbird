@@ -438,6 +438,7 @@ async function api(path, opts) {
     const r = await authFetch(path, opts);
     if (await lockIfRefused(r)) return null;
     if (!r.ok) {
+      await noteDatabaseProblem(r);
       // An action the server refused says why ("a run is already going");
       // pass that body on so the toast can show it. Reads stay null.
       if (!opts || !opts.method || opts.method === 'GET') return null;
@@ -448,6 +449,18 @@ async function api(path, opts) {
   } catch {
     return null;
   }
+}
+
+// A failing database is said out loud, once a minute, instead of looking like
+// an empty list ("database_unavailable" from the server).
+let _dbProblemAt = 0;
+async function noteDatabaseProblem(r) {
+  if (r.status !== 500) return;
+  const body = await r.clone().json().catch(() => null);
+  if (!body || body.error !== 'database_unavailable') return;
+  if (Date.now() - _dbProblemAt < 60000) return;
+  _dbProblemAt = Date.now();
+  showToast(body.message || 'Sellbird couldn\'t read its database.', 'error');
 }
 
 // ── Locked: no token, a wrong one, or the server can't load its own ──
@@ -2698,40 +2711,83 @@ function sourceName(key) {
   return own(names, key) || String(key || '').replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 }
 
-async function loadProspects() {
+let _prospectsTotal = 0, _prospectsLoading = false, _prospectsAgain = false, _searchTimer = null;
+const PROSPECTS_PAGE = 200, PROSPECTS_MAX = 500;
+
+// One page of people and how many match in all (the X-Total-Count header).
+async function apiPeople(offset, limit, q) {
+  try {
+    const r = await authFetch('/api/prospects?limit=' + limit + '&offset=' + offset +
+      (q ? '&q=' + encodeURIComponent(q) : ''));
+    if (await lockIfRefused(r)) return null;
+    if (!r.ok) { await noteDatabaseProblem(r); return null; }
+    const data = await r.json();
+    if (!Array.isArray(data)) return null;
+    const total = parseInt(r.headers.get('X-Total-Count'), 10);
+    return {data, total: Number.isFinite(total) ? total : offset + data.length};
+  } catch {
+    return null;
+  }
+}
+
+// `more` adds the next page; otherwise the list is read again from the top,
+// keeping as many people as were already on screen (up to PROSPECTS_MAX).
+async function loadProspects(more) {
   const el = document.getElementById('prospects-table');
-  const [data, pipe] = await Promise.all([api('/api/prospects'), api('/api/pipeline')]);
-  if (!data) { el.innerHTML = offlineState(); return; }
-  _prospects = data;
-  if (pipe && !pipe.error) _pipeline = pipe;
-  if (Array.isArray(data)) {
-    const companies = new Set(data.map(x => x.company_id || x.company).filter(Boolean)).size;
-    const talking = data.filter(x => ['talking', 'meeting_booked', 'proposal'].includes(x.stage)).length;
-    setAnswer('prospects', toneBadge('info', plural(data.length, 'person', 'people')),
-      data.length
-        ? plural(data.length, 'person', 'people') + (companies ? ' at ' + plural(companies, 'company', 'companies') : '') + '. ' +
-          (talking ? talking + (talking === 1 ? ' is' : ' are') + ' talking to you.' : 'Nobody is talking to you yet.')
-        : agentName() + ' hasn\'t found anyone yet.',
-      'People');
+  if (_prospectsLoading) { _prospectsAgain = more !== true; return; }   // read again once this one ends
+  _prospectsLoading = true;
+  try {
+    const q = _contactQuery.trim();
+    const offset = more === true ? _prospects.length : 0;
+    const limit = more === true ? PROSPECTS_PAGE : Math.min(Math.max(_prospects.length, PROSPECTS_PAGE), PROSPECTS_MAX);
+    const [page, pipe] = await Promise.all([apiPeople(offset, limit, q), more === true ? null : api('/api/pipeline')]);
+    if (!page) { if (more !== true) el.innerHTML = offlineState(); else showToast('Could not load more people.', 'error'); return; }
+    const data = page.data;
+    _prospects = more === true ? _prospects.concat(data) : data;
+    _prospectsTotal = page.total;
+    if (pipe && !pipe.error) _pipeline = pipe;
+    if (!q) {
+      const companies = new Set(_prospects.map(x => x.company_id || x.company).filter(Boolean)).size;
+      const talking = _prospects.filter(x => ['talking', 'meeting_booked', 'proposal'].includes(x.stage)).length;
+      const more_ = _prospectsTotal > _prospects.length;
+      setAnswer('prospects', toneBadge('info', plural(_prospectsTotal, 'person', 'people')),
+        _prospectsTotal
+          ? plural(_prospectsTotal, 'person', 'people') + (companies ? ' at ' + plural(companies, 'company', 'companies') + (more_ ? ' so far' : '') : '') + '. ' +
+            (talking ? talking + (talking === 1 ? ' is' : ' are') + ' talking to you.' : 'Nobody is talking to you yet.')
+          : agentName() + ' hasn\'t found anyone yet.',
+        'People');
+    }
+    lookingFor();
+    if (!_prospects.length && !q) {
+      el.innerHTML = emptyState(icon('contacts'), 'No one here yet',
+        'Sellbird hasn\'t found any prospects. Once it\'s running, the Scout agent searches the web for people matching your ideal customer profile in <b>sellbird.yaml</b>.');
+      return;
+    }
+    if (!document.getElementById('contact-rows')) {
+      el.innerHTML = '<div class="stages" id="contact-filters" role="group" aria-label="Filter by stage"></div>' +
+        '<div class="toolbar">' +
+        '<label class="search">' + icon('discover') +
+          '<input class="form-input" id="contact-search" type="search" placeholder="Search name, company, email" ' +
+          'aria-label="Search people" oninput="onContactSearch(this.value)"></label>' +
+        '<div class="chips" id="contact-sources" role="group" aria-label="Filter by source"></div>' +
+        '</div><div id="contact-rows"></div>';
+      // A rebuild after an offline blip must show the search still applied.
+      document.getElementById('contact-search').value = _contactQuery;
+    }
+    renderContacts();
+  } finally {
+    _prospectsLoading = false;
+    if (_prospectsAgain) { _prospectsAgain = false; loadProspects(); }
   }
-  lookingFor();
-  if (!data.length) {
-    el.innerHTML = emptyState(icon('contacts'), 'No one here yet',
-      'Sellbird hasn\'t found any prospects. Once it\'s running, the Scout agent searches the web for people matching your ideal customer profile in <b>sellbird.yaml</b>.');
-    return;
-  }
-  if (!document.getElementById('contact-rows')) {
-    el.innerHTML = '<div class="stages" id="contact-filters" role="group" aria-label="Filter by stage"></div>' +
-      '<div class="toolbar">' +
-      '<label class="search">' + icon('discover') +
-        '<input class="form-input" id="contact-search" type="search" placeholder="Search name, company, email" ' +
-        'aria-label="Search people" oninput="_contactQuery=this.value;renderContacts()"></label>' +
-      '<div class="chips" id="contact-sources" role="group" aria-label="Filter by source"></div>' +
-      '</div><div id="contact-rows"></div>';
-    // A rebuild after an offline blip must show the search still applied.
-    document.getElementById('contact-search').value = _contactQuery;
-  }
+}
+
+// Typing filters what is loaded at once, then asks the server, so a search
+// reaches everyone and not only the people already on screen.
+function onContactSearch(value) {
+  _contactQuery = value;
   renderContacts();
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(() => { _prospects = []; loadProspects(); }, 300);
 }
 
 // A quiet way from People to what Sellbird looks for: the signals you confirmed.
@@ -2823,7 +2879,6 @@ function contactRow(p, i) {
     (_optOut.id === p.id ? '<div class="row-detail">' + optOutPanel(p) + '</div>' : '');
 }
 
-const CONTACTS_SHOWN = 200;   // rows drawn at once; search narrows the rest
 
 function renderContacts() {
   const rowsEl = document.getElementById('contact-rows');
@@ -2836,7 +2891,7 @@ function renderContacts() {
   filtersEl.innerHTML = stages.map(f =>
     '<button type="button" class="stage' + (f[0] === _contactFilter ? ' on' : '') + '" aria-pressed="' + (f[0] === _contactFilter) +
       '" onclick="setContactFilter(\'' + f[0] + '\')"><b>' +
-      _prospects.filter(p => contactMatches(p, f[0]) && found(p) && inSource(p)).length + '</b><span>' + escHtml(f[1]) + '</span></button>'
+      _prospects.filter(p => contactMatches(p, f[0]) && found(p) && inSource(p)).length + (_prospects.length < _prospectsTotal ? '+' : '') + '</b><span>' + escHtml(f[1]) + '</span></button>'
   ).join('');
   const sources = [...new Set(_prospects.map(sourceOf))].sort();
   const sourcesEl = document.getElementById('contact-sources');
@@ -2851,10 +2906,12 @@ function renderContacts() {
       'Nothing matches that search and filter.') + '</div>';
     return;
   }
-  rowsEl.innerHTML = '<div class="w">' + rows.slice(0, CONTACTS_SHOWN).map(([p, i]) => contactRow(p, i)).join('') +
-    '<p class="w-f">' + (rows.length > CONTACTS_SHOWN ? 'Showing the first ' + CONTACTS_SHOWN + ' of ' : '') +
-    rows.length + ' of ' + _prospects.length + ' people' +
-    (rows.length > CONTACTS_SHOWN ? '. Search to narrow it down.' : '') + '</p></div>';
+  const unseen = _prospectsTotal - _prospects.length;
+  rowsEl.innerHTML = '<div class="w">' + rows.map(([p, i]) => contactRow(p, i)).join('') +
+    '<p class="w-f">' + rows.length + ' of ' + (unseen > 0 ? _prospectsTotal : _prospects.length) +
+    (q ? ' matching people' : ' people') +
+    (unseen > 0 ? '. <button type="button" class="btn btn-sm" onclick="loadProspects(true)">Load ' +
+      Math.min(PROSPECTS_PAGE, unseen) + ' more</button>' : '') + '</p></div>';
 }
 
 // Why someone is opted out, and undoing it. Sellbird never moves anyone off
@@ -5050,7 +5107,7 @@ function agentHtml(d) {
     const ok = q.status >= 200 && q.status < 300;
     const refused = q.status === 403;
     return '<div class="row"><span class="time">' + relTime(q.created_at) + '</span><div class="grow"><p class="t">' + (q.what !== q.path ? escHtml(q.what) : 'Tried something that is yours alone') + '</p>' +
-      '<p class="s mono">' + escHtml(q.method) + ' ' + escHtml(q.path) + '</p></div>' +
+      '<p class="s mono">' + (q.actor === 'pane' ? 'Browser pane · ' : '') + escHtml(q.method) + ' ' + escHtml(q.path) + '</p></div>' +
       '<span class="tag ' + (ok ? 'good' : refused ? 'bad' : 'wait') + '">' + (ok ? 'Done' : refused ? 'Refused' : 'Failed') + '</span></div>';
   }).join('');
   return '<div class="secs">' +

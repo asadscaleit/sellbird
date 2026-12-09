@@ -36,9 +36,10 @@ async def _approved(state, pid, kind="sequence", body="A short, plain note. Ques
     )
 
 
-def _sender(state, provider, address=ADDRESS, line=LINE):
+def _sender(state, provider, address=ADDRESS, line=LINE, require_address=True):
     sender = make_sender(state, provider)
-    sender.config.compliance = ComplianceConfig(postal_address=address, opt_out_line=line)
+    sender.config.compliance = ComplianceConfig(postal_address=address, opt_out_line=line,
+                                                require_postal_address=require_address)
     return sender
 
 
@@ -66,11 +67,66 @@ async def test_replies_get_no_footer(state):
 
 
 @pytest.mark.asyncio
-async def test_without_an_address_cold_email_still_goes_with_the_opt_out_line(state, caplog):
+async def test_without_an_address_cold_email_waits_for_you_with_the_reason(state):
+    """CAN-SPAM needs the address in every cold email, so none goes out without it."""
+    pid = await seed_prospect(state, status="contacted")
+    item_id = await _approved(state, pid)
+    provider = FakeProvider()
+    await _sender(state, provider, address="")._drain_due()
+    assert provider.sent == []
+    row = await state.get_outbox_item(item_id)
+    assert row["status"] == "pending_review"
+    assert row["error"].startswith("held for your review: ") and "postal_address" in row["error"]
+
+
+@pytest.mark.asyncio
+async def test_once_the_address_is_set_and_it_is_approved_again_it_goes(state):
+    pid = await seed_prospect(state, status="contacted")
+    item_id = await _approved(state, pid)
+    provider = FakeProvider()
+    await _sender(state, provider, address="")._drain_due()
+    assert provider.sent == []
+    await state.approve_outbox(item_id)
+    await _sender(state, provider)._drain_due()
+    assert provider.sent and provider.sent[0]["body"].endswith(ADDRESS + "\n" + LINE)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_is_never_held_for_the_address(state):
+    pid = await seed_prospect(state, status="replied")
+    await _approved(state, pid, kind="reply", body="Sure, Tuesday works. Talk then?")
+    provider = FakeProvider()
+    await _sender(state, provider, address="")._drain_due()
+    assert provider.sent[0]["body"] == "Sure, Tuesday works. Talk then?"
+
+
+@pytest.mark.asyncio
+async def test_do_not_contact_still_wins_over_the_address_hold(state):
+    pid = await seed_prospect(state, status="contacted")
+    item_id = await _approved(state, pid)
+    sender = _sender(state, FakeProvider(), address="")
+    sender.config.compliance = ComplianceConfig(do_not_contact=["acme.com"])
+    await sender._drain_due()
+    row = await state.get_outbox_item(item_id)
+    assert row["status"] != "pending_review" and "do-not-contact" in row["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_hand_built_config_with_no_compliance_section_is_not_judged(state):
     pid = await seed_prospect(state, status="contacted")
     await _approved(state, pid)
     provider = FakeProvider()
-    await _sender(state, provider, address="")._drain_due()
+    sender = make_sender(state, provider)         # Cfg has no compliance section at all
+    await sender._drain_due()
+    assert provider.sent
+
+
+@pytest.mark.asyncio
+async def test_the_hold_can_be_turned_off_and_sends_with_the_old_warning(state, caplog):
+    pid = await seed_prospect(state, status="contacted")
+    await _approved(state, pid)
+    provider = FakeProvider()
+    await _sender(state, provider, address="", require_address=False)._drain_due()
     assert provider.sent[0]["body"] == "A short, plain note. Question?\n\n" + LINE
     assert "postal_address" in caplog.text
 
@@ -80,8 +136,19 @@ async def test_both_lines_can_be_turned_off(state):
     pid = await seed_prospect(state, status="contacted")
     await _approved(state, pid)
     provider = FakeProvider()
-    await _sender(state, provider, address="", line="")._drain_due()
+    await _sender(state, provider, address="", line="", require_address=False)._drain_due()
     assert provider.sent[0]["body"] == "A short, plain note. Question?"
+
+
+def test_the_notice_says_cold_email_is_held_while_the_address_is_missing():
+    held = compliance_notice(SimpleNamespace(
+        channels=SimpleNamespace(email=SimpleNamespace(enabled=True)),
+        compliance=ComplianceConfig(postal_address="")))
+    assert "held for your review" in held and "postal address" in held
+    allowed = compliance_notice(SimpleNamespace(
+        channels=SimpleNamespace(email=SimpleNamespace(enabled=True)),
+        compliance=ComplianceConfig(postal_address="", require_postal_address=False)))
+    assert "will go out without" in allowed
 
 
 @pytest.mark.asyncio

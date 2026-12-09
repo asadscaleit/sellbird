@@ -16,6 +16,16 @@ request, allowed or refused, is written to a log you can read there.
 The list is an allowlist on purpose: a route added to the dashboard later is
 yours until someone decides the agent may call it. An extension adds its own
 agent routes with ``registry.add_agent_route`` (sellbird.extensions).
+
+A browser pane the agent opened (principal "pane") is the agent's too: the
+agent mints the sign-in link with its own token and can redeem it with a plain
+HTTP request, so a pane may never do more than the agent's key can. It reads
+everything the dashboard shows and changes only what ``pane_may`` allows: the
+agent's routes, plus a few that can only make things safer (sign panes out,
+switch the agent off, pause sending, go back to approval). Every other write,
+whether an approval, an edit to the Outbox, a key or a setting, a purchase, a
+removal from the never-email list or a start, is the person's own dashboard
+sign-in alone.
 """
 
 from __future__ import annotations
@@ -190,6 +200,41 @@ def agent_may(method: str, path: str, extra=()) -> bool:
     return any(m == method and p.fullmatch(path) for m, p in (*_BUILT_IN, *extra))
 
 
+PANE_ONLY = {
+    "error": "user_only",
+    "message": "Open your own Sellbird dashboard link to do this. A browser pane your agent "
+               "opened can read and draft, but only you can approve, send, spend, or change "
+               "settings and keys (run 'sellbird dashboard --url' for your link).",
+}
+
+# Writes a pane may make beyond the agent's routes. Each can only make Sellbird
+# safer, or is checked again by its own route (autopilot and switching the
+# agent back on stay yours alone there).
+PANE_EXTRA_ROUTES: tuple[tuple[str, str], ...] = (
+    ("POST", r"/api/navigate/ack"),     # the tab says it switched page
+    ("POST", r"/api/pane/sign-out"),    # signing panes out
+    ("POST", r"/api/agent/access"),     # off only: switching on is checked in the route
+    ("POST", r"/api/sending-mode"),     # back to approval only: autopilot is checked in the route
+    ("POST", r"/api/sellbird/stop"),    # stopping the engine
+    ("POST", r"/api/discover/stop"),    # stopping a search that is spending
+    ("POST", r"/api/suppressions"),     # adding to the never-email list can only stop contact
+    ("POST", r"/api/cohort"),           # a count of matching companies: a read sent as a POST
+)
+_PANE_EXTRA = _compile(PANE_EXTRA_ROUTES)
+READ_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+def pane_may(method: str, path: str, extra=()) -> bool:
+    """Whether a browser pane the agent opened may make this request: any
+    read, and only the writes the agent's own key may make (plus a few that
+    can only make Sellbird safer)."""
+    method = method.upper()
+    if method in READ_METHODS:
+        return True
+    return agent_may(method, path, extra) or any(
+        m == method and p.fullmatch(path) for m, p in _PANE_EXTRA)
+
+
 AGENT_OFF = {
     "error": "agent_off",
     "message": "The user has switched agent access off in the Sellbird dashboard "
@@ -201,32 +246,42 @@ class AgentPolicy:
     """ASGI middleware, inside DashboardGuard: a request made with the agent's
     token reaches only the allowed routes, and none at all while the user has
     switched agent access off. ``is_off`` answers that; ``record`` is told
-    the method, path and status of every agent request. Both are optional and
-    neither may break a request: a failure in either is swallowed."""
+    the method, path and status of every agent request (and, with
+    ``actor="pane"``, of every write made from a pane the agent opened). Both
+    are optional and neither may break a request: a failure in either is
+    swallowed. A pane's writes are held to ``pane_may``; its reads pass."""
 
     def __init__(self, app, is_off=None, record=None):
         self.app = app
         self.is_off = is_off
         self.record = record
 
-    async def _note(self, scope, status: int) -> None:
+    async def _note(self, scope, status: int, actor: str = "agent") -> None:
         if self.record is None:
             return
         try:
-            await self.record(scope["method"], scope["path"], status)
+            if actor == "agent":
+                await self.record(scope["method"], scope["path"], status)
+            else:
+                await self.record(scope["method"], scope["path"], status, actor=actor)
         except Exception:
             pass
 
-    async def _refuse(self, scope, send, payload: dict) -> None:
+    async def _refuse(self, scope, send, payload: dict, actor: str = "agent") -> None:
         body = json.dumps(payload).encode()
         await send({"type": "http.response.start", "status": 403,
                     "headers": [(b"content-type", b"application/json"),
                                 (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
-        await self._note(scope, 403)
+        await self._note(scope, 403, actor)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or (scope.get("state") or {}).get("principal") != "agent":
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        principal = (scope.get("state") or {}).get("principal")
+        if principal == "pane":
+            return await self._pane(scope, receive, send)
+        if principal != "agent":
             return await self.app(scope, receive, send)
         off = False
         if self.is_off is not None:
@@ -251,3 +306,24 @@ class AgentPolicy:
             await self.app(scope, receive, watch)
         finally:
             await self._note(scope, seen["status"] or 500)
+
+    async def _pane(self, scope, receive, send):
+        """A browser pane the agent opened: reads pass, writes are the agent's."""
+        method = scope["method"].upper()
+        if method in READ_METHODS:
+            return await self.app(scope, receive, send)
+        from sellbird import extensions
+        extra = _compile(extensions.registry().agent_routes)
+        if not pane_may(method, scope["path"], extra):
+            return await self._refuse(scope, send, PANE_ONLY, actor="pane")
+        seen = {"status": 0}
+
+        async def watch(message):
+            if message["type"] == "http.response.start":
+                seen["status"] = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, watch)
+        finally:
+            await self._note(scope, seen["status"] or 500, actor="pane")

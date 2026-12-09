@@ -13,10 +13,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Python deps first (cached layer — rebuilds only when requirements change),
+# Python deps first (cached layer — rebuilds only when the lock file changes),
 # then Chromium + its system libraries in the same layer cleanup pass.
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
+# requirements.lock pins every package, direct and transitive, to an exact
+# version and file hash (regenerate it with the command in its header), so two
+# builds of the same commit install the same code and a swapped package fails.
+COPY requirements.lock .
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 

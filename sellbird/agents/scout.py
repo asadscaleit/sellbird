@@ -8,17 +8,18 @@ real people/companies.
 Search backends (in priority order):
 1. SERP API (Serper.dev) — if SERPER_API_KEY is set, reliable and fast
 2. TinyFish Search API — if TINYFISH_API_KEY is set (free, 30 searches a minute)
-3. DuckDuckGo HTML — free, no rate limiting, good fallback
-4. Bing — free, less aggressive than Google
-5. Google — aggressive rate limiting, used last
+3. Only with ``scout.allow_html_search_fallback: true`` (off by default, because those
+   engines' terms forbid automated queries): DuckDuckGo, Bing and Google result pages.
+With no key and the fallback off, Scout says so and searches nothing.
 
 Each cycle runs 2-3 queries max to avoid rate limits. Queries are
 tracked in the DB so they spread across heartbeat cycles.
 
 Hardening notes:
 - All outbound HTTP goes through ``_fetch`` which adds timeouts, retries
-  with exponential backoff + jitter, rotating user-agents, and detection
-  of rate-limit / block / captcha responses.
+  with exponential backoff + jitter, an honest user-agent, robots.txt checks
+  for website pages (sellbird.robots), and detection of rate-limit / block /
+  captcha responses.
 - Every parse path is defensive: malformed HTML or JSON never crashes a
   cycle, it just yields zero results for that source.
 - Prospects and companies are deduplicated both against the DB and
@@ -50,6 +51,7 @@ from sellbird.integrations.linkedin import LinkedInAutomation
 from sellbird.models.company import Company
 from sellbird.models.prospect import COMPANY_INBOX_SOURCE, Prospect
 from sellbird.public_http import public_http_client
+from sellbird.robots import Fetched, RobotsPolicy, default_user_agent
 from sellbird.state import StateManager
 from sellbird.untrusted import UNTRUSTED_RULE, fence
 
@@ -106,9 +108,15 @@ MAX_PROSPECTS_PER_CYCLE = 25
 # 15 minutes would spend a free-tier month in a few hours otherwise.
 HUNTER_DOMAINS_PER_CYCLE = 1
 
-# Rotate a small pool of realistic desktop user-agents. Scrapers that always
-# send one UA are trivially fingerprinted and blocked.
-USER_AGENTS = [
+# Services Scout calls on purpose, not websites it reads: search APIs (no robots.txt
+# check) and the search-engine result pages of the opt-in fallback.
+SEARCH_API_HOSTS = frozenset({"google.serper.dev", "api.search.tinyfish.ai"})
+SEARCH_ENGINE_HOSTS = frozenset({"html.duckduckgo.com", "www.bing.com", "www.google.com"})
+
+# Browser-like user-agents, used ONLY by the opt-in search-engine page fallback
+# (scout.allow_html_search_fallback). Everything else, website pages included,
+# is fetched as "Sellbird/<version>" (crawl.user_agent), not as a browser.
+BROWSER_USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -282,15 +290,47 @@ class Scout:
 
     # ── Central HTTP layer (timeouts, retries, backoff, UA rotation) ──
 
-    def _headers(self, extra: dict | None = None) -> dict:
+    def _crawl(self):
+        from sellbird.config import CrawlConfig
+        return getattr(getattr(self, "config", None), "crawl", None) or CrawlConfig()
+
+    def _user_agent(self) -> str:
+        return self._crawl().user_agent or default_user_agent()
+
+    def _headers(self, extra: dict | None = None, browser_ua: bool = False) -> dict:
         headers = {
-            "User-Agent": random.choice(USER_AGENTS),
+            "User-Agent": random.choice(BROWSER_USER_AGENTS) if browser_ua else self._user_agent(),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
         if extra:
             headers.update(extra)
         return headers
+
+    async def _robots_fetch(self, url: str) -> Fetched:
+        """One site's robots.txt, through the same network boundary as its pages."""
+        try:
+            async with public_http_client(timeout=10) as client:
+                resp = await client.request("GET", url, headers={"User-Agent": self._user_agent(),
+                                                                 "Accept": "text/plain,*/*;q=0.5"})
+        except Exception as e:
+            logger.debug(f"robots.txt fetch failed ({url[:80]}): {e}")
+            return Fetched(None)
+        if self._looks_blocked(getattr(resp, "text", "") or "", resp.status_code):
+            # A bot wall in front of robots.txt: note it as such (it won't clear on
+            # retry) and leave the site alone, as for any other page.
+            self.__dict__.setdefault("_challenged", set()).add(self._host(url))
+            return Fetched(None)
+        return Fetched(resp.status_code, resp.text if resp.status_code == 200 else "")
+
+    def _robots_policy(self) -> RobotsPolicy:
+        policy = self.__dict__.get("_robots")
+        if policy is None:
+            crawl = self._crawl()
+            policy = self.__dict__["_robots"] = RobotsPolicy(
+                self._robots_fetch, enabled=crawl.respect_robots,
+                max_crawl_delay=crawl.max_crawl_delay)
+        return policy
 
     @staticmethod
     def _looks_blocked(text: str, status: int = 200) -> bool:
@@ -322,8 +362,17 @@ class Scout:
         """Fetch a URL with retries, exponential backoff and jitter.
 
         Returns the Response on a usable 2xx, or None on exhausted retries,
-        block detection, or any transport error. Never raises.
+        block detection, a page the site's robots.txt disallows for Sellbird, or
+        any transport error. Never raises. The search APIs Scout calls on purpose
+        (SEARCH_API_HOSTS) aren't website crawling and skip the robots check; the
+        opt-in search-engine pages (SEARCH_ENGINE_HOSTS) skip it too and are asked
+        for as a browser, which is the whole reason that fallback is off by default.
         """
+        host = (urlparse(url).hostname or "").lower()
+        browser_ua = host in SEARCH_ENGINE_HOSTS
+        if host not in SEARCH_API_HOSTS and not browser_ua:
+            if not await self._robots_policy().permit(url):
+                return None
         last_status = None
         for attempt in range(retries):
             try:
@@ -332,7 +381,7 @@ class Scout:
                         method,
                         url,
                         json=json_body,
-                        headers=self._headers(headers),
+                        headers=self._headers(headers, browser_ua=browser_ua),
                     )
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 logger.debug(f"Fetch transport error ({url[:80]}): {e}")
@@ -392,7 +441,9 @@ class Scout:
         """Search the web using the best available backend.
 
         Returns list of (url, snippet) tuples.
-        Tries backends in order: Serper API → TinyFish Search API → DuckDuckGo → Bing → Google.
+        Tries backends in order: Serper API → TinyFish Search API. Only when
+        ``scout.allow_html_search_fallback`` is on, also DuckDuckGo → Bing → Google
+        result pages (their terms forbid automated queries, so it is off by default).
         """
         if self._queries_this_cycle >= MAX_QUERIES_PER_CYCLE:
             logger.info("Scout: Query limit reached for this cycle. Will continue next cycle.")
@@ -411,11 +462,15 @@ class Scout:
             backends.append(lambda: self._search_serper(query, serper_key))
         if tinyfish_key:
             backends.append(lambda: self._search_tinyfish(query, tinyfish_key))
-        backends.extend([
-            lambda: self._search_duckduckgo(query),
-            lambda: self._search_bing(query),
-            lambda: self._search_google(query),
-        ])
+        if getattr(getattr(self.config, "scout", None), "allow_html_search_fallback", False):
+            backends.extend([
+                lambda: self._search_duckduckgo(query),
+                lambda: self._search_bing(query),
+                lambda: self._search_google(query),
+            ])
+        elif not backends:
+            await self._note_no_search_provider()
+            return []
 
         for backend in backends:
             try:
@@ -428,6 +483,21 @@ class Scout:
 
         logger.warning(f"Scout: All search backends failed for: {query[:80]}")
         return []
+
+    async def _note_no_search_provider(self) -> None:
+        """Say, once, that there is nothing to search with, and how to fix it: a
+        search that silently returns nothing reads like a market with no businesses."""
+        if self.__dict__.get("_warned_no_search"):
+            return
+        self.__dict__["_warned_no_search"] = True
+        message = ("Scout can't search the web: no search provider is set up. Add a free "
+                   "TinyFish key (TINYFISH_API_KEY) or a Serper key (SERPER_API_KEY) to .env. "
+                   "Reading search-engine pages is off (scout.allow_html_search_fallback).")
+        logger.warning(message)
+        try:
+            await self.state.log_action("scout_no_search_provider", "scout", {"message": message})
+        except Exception as e:     # a log line is not worth a failed cycle
+            logger.debug(f"could not record the missing search provider: {e}")
 
     @staticmethod
     def _dedupe_results(results: list[tuple[str, str]]) -> list[tuple[str, str]]:

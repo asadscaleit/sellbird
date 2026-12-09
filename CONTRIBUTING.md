@@ -53,6 +53,24 @@ something is pushed to a public repository, deleting it later doesn't remove it:
 old commits stay reachable by their hash and PR descriptions keep an edit
 history.
 
+## Checks before you open a pull request
+
+```bash
+pip install -e ".[dev]" ruff
+ruff check .              # syntax, pyflakes and security rules; CI runs the same
+python -m pytest -q       # offline: fake providers and mock transports, no real mail or sites
+```
+
+Dependencies are pinned by hash in `requirements.lock` (runtime) and `requirements-dev.lock`
+(runtime and tests). After changing `dependencies` in `pyproject.toml`, regenerate both with the
+command at the top of each file (`uv pip compile pyproject.toml --universal --python-version 3.11
+--generate-hashes -o requirements.lock`, and the same with `--extra dev` for the dev one); CI fails
+if they are out of date and runs `pip-audit` against them.
+
+A new dashboard route that writes is the person's alone by default: add `dependencies=OWNER_ONLY`
+(`sellbird/owner_only.py`). To let the agent's key call it, add it to `agent_policy.AGENT_ROUTES` and
+to the reviewed list in `tests/test_pane_escalation.py`.
+
 ## Test and verification email
 
 Every test or verification email goes to an address you own, set up for that

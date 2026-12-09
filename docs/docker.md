@@ -39,6 +39,8 @@ To train later, use `docker compose run --rm sellbird train <product-url>`;
 from the checkout: restart after updating it, and rebuild when dependencies or
 the Dockerfile change. The build context excludes local data and credentials.
 
+The image installs Python packages from `requirements.lock`, which pins every package to an exact version and file hash (`pip install --require-hashes`), so two builds of the same commit install the same code. Refresh it with the command in its header, then rebuild.
+
 The dashboard listens on 5555. If you change the port in the Compose `command`,
 change the Dockerfile health-check port too and rebuild. Stop the service with
 `docker compose down`; its files remain in the checkout. Use a host install if

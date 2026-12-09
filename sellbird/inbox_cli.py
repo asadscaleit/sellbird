@@ -58,6 +58,9 @@ def register(subparsers) -> None:
         if kind == "smtp":
             p.add_argument("--smtp-host", required=True)
             p.add_argument("--smtp-port", type=int, default=587)
+            p.add_argument("--smtp-security", default="auto",
+                           choices=("auto", "starttls", "ssl", "none"),
+                           help="auto: TLS on 465, STARTTLS elsewhere. none: localhost only.")
             p.add_argument("--username", default="", help="Defaults to the address")
             p.add_argument("--imap-host", default="", help="Defaults to the SMTP host")
             p.add_argument("--imap-port", type=int, default=993)
@@ -157,7 +160,8 @@ async def connect_flow(args, store: MailboxStore, secrets: SecretStore, config, 
             settings = SmtpSettings(
                 host=args.smtp_host, username=args.username or args.address.strip().lower(),
                 password=read_smtp_password(args), port=args.smtp_port,
-                imap_host=args.imap_host, imap_port=args.imap_port)
+                imap_host=args.imap_host, imap_port=args.imap_port,
+                security=getattr(args, "smtp_security", "auto"))
             mailbox_id = await connect_smtp_mailbox(store, secrets, config, settings=settings,
                                                     **common)
         else:

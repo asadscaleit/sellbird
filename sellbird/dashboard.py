@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from pathlib import Path
 import aiosqlite
 import yaml
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import (
     HTMLResponse, JSONResponse, PlainTextResponse, Response,
 )
@@ -34,6 +35,8 @@ from starlette.routing import Mount
 logger = logging.getLogger("sellbird.dashboard")
 
 from sellbird import agent_policy  # noqa: E402
+from sellbird.owner_only import OWNER_ONLY, OwnerOnly, owner_refusal, refusal_for  # noqa: E402
+from sellbird.integrations.smtp_mail import SECURITY_MODES as SMTP_SECURITY_MODES  # noqa: E402
 from sellbird import dashboard_auth as auth  # noqa: E402
 from sellbird.paths import PACKAGE_ROOT, PROJECT_ROOT, is_checkout  # noqa: E402
 from sellbird import storage  # noqa: E402
@@ -76,10 +79,10 @@ async def _agent_is_off() -> bool:
     return (await _state().get_setting(AGENT_ACCESS_KEY) or "") == "off"
 
 
-async def _record_agent_request(method: str, path: str, status: int) -> None:
+async def _record_agent_request(method: str, path: str, status: int, actor: str = "agent") -> None:
     state = _state()
     await state.init_db()
-    await state.log_agent_request(method, path, status)
+    await state.log_agent_request(method, path, status, actor)
 
 
 # Innermost first: the guard (added next) sets the principal before this runs.
@@ -113,6 +116,28 @@ class home_middleware:
 app.add_middleware(home_middleware)
 
 
+@app.exception_handler(OwnerOnly)
+async def _owner_only(request: Request, exc: OwnerOnly):
+    return refusal_for(exc.principal)
+
+
+class DatabaseError(Exception):
+    """Sellbird's database couldn't be read (locked, corrupt, unreadable).
+
+    Answered as a 500 ``database_unavailable``, so a failing database never
+    looks like an empty one."""
+
+
+@app.exception_handler(DatabaseError)
+async def _database_error(request: Request, exc: DatabaseError):
+    # No SQL, path or driver text goes to the page: the log has it.
+    return JSONResponse(
+        {"error": "database_unavailable",
+         "message": "Sellbird couldn't read its database. If another program has data/sellbird.db "
+                    "open, close it; otherwise check the log. What you see may be out of date."},
+        status_code=500)
+
+
 @app.exception_handler(NotOnHosted)
 async def _not_on_hosted(request: Request, exc: NotOnHosted):
     return JSONResponse(exc.payload, status_code=409)
@@ -126,11 +151,20 @@ _env_lock = asyncio.Lock()
 # ── Helpers ──
 
 
+# SQLite's wording for a table or column that isn't there yet: a fresh install,
+# or a database the engine hasn't migrated since an upgrade. That is "no data
+# yet", not a failure.
+_NOT_CREATED_YET = ("no such table", "no such column")
+
+
 async def query_db(sql: str, params: tuple = ()) -> list[dict]:
     """Run a query and return results as list of dicts.
 
-    Never raises: a missing DB file, missing table, or malformed schema
-    returns [] so no dashboard route can 500 on an empty install.
+    Returns [] only when there is nothing to read yet: no database file, or a
+    table or column that hasn't been created (an empty install). Every other
+    failure (a locked, corrupt or unreadable database, bad SQL) raises
+    ``DatabaseError``, which the API answers as ``database_unavailable``
+    instead of passing an outage off as "no results".
     """
     if not DB_PATH.exists():
         return []
@@ -140,9 +174,15 @@ async def query_db(sql: str, params: tuple = ()) -> list[dict]:
             async with db.execute(sql, params) as cursor:
                 rows = await cursor.fetchall()
                 return [dict(r) for r in rows]
+    except sqlite3.OperationalError as e:
+        if any(text in str(e).lower() for text in _NOT_CREATED_YET):
+            logger.info("query_db: nothing to read yet (%s)", e)
+            return []
+        logger.error("query_db failed (%s): %s", sql.split(None, 4)[:4], e)
+        raise DatabaseError(str(e)) from e
     except Exception as e:
-        logger.warning("query_db failed (%s): %s", sql.split(None, 4)[:4], e)
-        return []
+        logger.error("query_db failed (%s): %s", sql.split(None, 4)[:4], e)
+        raise DatabaseError(str(e)) from e
 
 
 def _mask_key(key: str) -> str:
@@ -589,7 +629,7 @@ async def campaign_report(campaign_id: str):
             "reply_rate": round(100 * replied / reached) if reached else 0}
 
 
-@app.post("/api/finding-choice")
+@app.post("/api/finding-choice", dependencies=OWNER_ONLY)
 async def set_finding_choice():
     """You chose the free way to find businesses and people: Today stops suggesting it."""
     state = _state()
@@ -625,7 +665,7 @@ async def get_settings():
         "INSTANTLY_API_KEY", "LINKEDIN_EMAIL", "LINKEDIN_PASSWORD",
         "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
         "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET",
-        "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD",
+        "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_SECURITY",
         "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME", "IMAP_PASSWORD",
         "M365_CLIENT_ID", "M365_TENANT_ID",
         "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY",
@@ -655,6 +695,7 @@ async def get_settings():
         "smtp_host": env_vars.get("SMTP_HOST", ""),
         "smtp_port": env_vars.get("SMTP_PORT", ""),
         "smtp_username": env_vars.get("SMTP_USERNAME", ""),
+        "smtp_security": env_vars.get("SMTP_SECURITY", "") or "auto",
         "smtp_password_set": is_set("SMTP_PASSWORD"),
         "imap_host": env_vars.get("IMAP_HOST", ""),
         "imap_port": env_vars.get("IMAP_PORT", ""),
@@ -671,7 +712,7 @@ async def get_settings():
     }
 
 
-@app.post("/api/settings/env")
+@app.post("/api/settings/env", dependencies=OWNER_ONLY)
 async def save_env_settings(request: Request):
     """Save environment variables to .env file."""
     try:
@@ -685,7 +726,7 @@ async def save_env_settings(request: Request):
         for key in ["INSTANTLY_API_KEY", "LINKEDIN_EMAIL", "LINKEDIN_PASSWORD",
                      "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
                      "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET",
-                     "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD",
+                     "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_SECURITY",
                      "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME", "IMAP_PASSWORD",
                      "M365_CLIENT_ID", "M365_TENANT_ID",
                      "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY"]:
@@ -699,6 +740,9 @@ async def save_env_settings(request: Request):
                 if key.endswith("_PORT") and value.strip() and not value.strip().isdigit():
                     return JSONResponse({"success": False, "message": f"{key} must be a number."},
                                         status_code=400)
+                if key == "SMTP_SECURITY" and value.strip().lower() not in ("", *SMTP_SECURITY_MODES):
+                    return JSONResponse({"success": False, "message": "SMTP_SECURITY must be one of: "
+                                         + ", ".join(SMTP_SECURITY_MODES) + "."}, status_code=400)
                 if len(value) > 4096 or "\x00" in value:
                     return JSONResponse({"success": False, "message": f"{key} is invalid."},
                                         status_code=400)
@@ -710,6 +754,10 @@ async def save_env_settings(request: Request):
             except Exception as e:
                 logger.warning("Failed to write .env: %s", e)
                 return {"success": False, "message": "Could not write .env file."}
+            # Which settings changed, never their values.
+            state = _state()
+            await state.init_db()
+            await state.log_action("settings_changed", "you", {"keys": sorted(updates)})
             # The sign-in clients take effect now, so the Inboxes tab can sign in
             # without a restart (load_dotenv never overwrites a value already set).
             for key in ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "M365_CLIENT_ID", "M365_TENANT_ID"):
@@ -718,7 +766,7 @@ async def save_env_settings(request: Request):
     return {"success": True}
 
 
-@app.post("/api/trulyinbox/connect")
+@app.post("/api/trulyinbox/connect", dependencies=OWNER_ONLY)
 async def trulyinbox_connect(request: Request):
     """Check a TrulyInbox key against the sending mailbox, then save it to .env."""
     from sellbird import deliverability as d
@@ -770,14 +818,14 @@ async def get_rename_notice():
     return {"show": legacy.welcome_pending(legacy.PROJECT_ROOT)}
 
 
-@app.post("/api/rename-notice/dismiss")
+@app.post("/api/rename-notice/dismiss", dependencies=OWNER_ONLY)
 async def dismiss_rename_notice():
     from sellbird import legacy
     legacy.dismiss_welcome(legacy.PROJECT_ROOT)
     return {"success": True}
 
 
-@app.post("/api/trulyinbox/other")
+@app.post("/api/trulyinbox/other", dependencies=OWNER_ONLY)
 async def trulyinbox_other():
     """The user warms their mailbox with another service: stop recommending one."""
     from sellbird.integrations import trulyinbox as ti
@@ -854,7 +902,7 @@ async def preview_offer(request: Request):
         return JSONResponse({"ok": False, "message": "The preview failed. Try again."}, status_code=502)
 
 
-@app.post("/api/offer")
+@app.post("/api/offer", dependencies=OWNER_ONLY)
 async def save_offer_route(request: Request):
     """Save the offer to product.offer.entry. The Writer reads it on its next run."""
     from sellbird.offer import MAX_OFFER_CHARS, save_offer
@@ -892,7 +940,7 @@ async def get_company():
         return JSONResponse({"error": f"Couldn't read your config: {e}"}, status_code=500)
 
 
-@app.post("/api/company")
+@app.post("/api/company", dependencies=OWNER_ONLY)
 async def save_company_route(request: Request):
     """Save one edited section of Your company to the config file."""
     from sellbird.offer import save_company
@@ -928,7 +976,7 @@ async def propose_offer(request: Request):
                                     "(dashboard → Your company → Your offer → Use this offer)."}
 
 
-@app.delete("/api/offer/propose")
+@app.delete("/api/offer/propose", dependencies=OWNER_ONLY)
 async def dismiss_proposed_offer():
     from sellbird.offer import PROPOSED_KEY
     state = _state()
@@ -937,7 +985,7 @@ async def dismiss_proposed_offer():
     return {"success": True}
 
 
-@app.post("/api/settings/test-instantly")
+@app.post("/api/settings/test-instantly", dependencies=OWNER_ONLY)
 async def test_instantly(request: Request):
     """Test an Instantly API key."""
     try:
@@ -1047,7 +1095,7 @@ async def get_company_contacts(company_id: str):
 # ── Feedback ──
 
 
-@app.post("/api/feedback")
+@app.post("/api/feedback", dependencies=OWNER_ONLY)
 async def add_feedback(request: Request):
     """Add a comment/feedback on any entity."""
     try:
@@ -1114,7 +1162,7 @@ async def get_sellbird_status():
             "sending_paused": paused}
 
 
-@app.post("/api/sellbird/start")
+@app.post("/api/sellbird/start", dependencies=OWNER_ONLY)
 async def start_sellbird():
     """Start Sellbird's heartbeat loop as a subprocess."""
     global _sellbird_process, _sellbird_started_at
@@ -1422,9 +1470,45 @@ async def get_usage():
     }
 
 
+PROSPECTS_PAGE = 200      # what a plain GET returns, as before
+PROSPECTS_PAGE_MAX = 500
+_PROSPECT_SEARCH_COLUMNS = ("first_name", "last_name", "company", "email", "title")
+
+
+def _like_pattern(text: str) -> str:
+    """A LIKE pattern matching ``text`` anywhere, with % _ and \\ taken literally."""
+    escaped = text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 @app.get("/api/prospects")
-async def get_prospects():
-    rows = await query_db("SELECT * FROM prospects ORDER BY created_at DESC LIMIT 200")
+async def get_prospects(
+    response: Response,
+    limit: int = Query(PROSPECTS_PAGE, ge=1, le=PROSPECTS_PAGE_MAX),
+    offset: int = Query(0, ge=0, le=10_000_000),
+    q: str = Query("", max_length=200),
+    stage: str = Query("", max_length=40),
+):
+    """People, newest first, a page at a time. With no parameters it is the
+    newest 200 as a bare list, as before. ``offset`` and ``limit`` page through
+    everyone; ``q`` searches name, company, email and title; ``stage`` keeps
+    one pipeline stage. ``X-Total-Count`` is how many match, so a page can say
+    "200 of 1,340" and know whether there is more."""
+    where, params = [], []
+    if q.strip():
+        like = _like_pattern(q.strip())
+        where.append("(" + " OR ".join(
+            f"LOWER(COALESCE({c}, '')) LIKE ? ESCAPE '\\'" for c in _PROSPECT_SEARCH_COLUMNS) + ")")
+        params += [like] * len(_PROSPECT_SEARCH_COLUMNS)
+    if stage.strip():
+        where.append("COALESCE(stage, 'new') = ?")
+        params.append(stage.strip())
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    total = await _scalar(f"SELECT COUNT(*) FROM prospects{clause}", tuple(params))
+    rows = await query_db(
+        f"SELECT * FROM prospects{clause} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset))
+    response.headers["X-Total-Count"] = str(total)
     # Someone whose opt-out was undone keeps a way to see what happened.
     undone = {r["pid"] for r in await query_db(
         "SELECT DISTINCT json_extract(details_json, '$.prospect_id') AS pid FROM actions "
@@ -1500,7 +1584,7 @@ async def draft_text(request: Request):
     return result if result["success"] else JSONResponse(result, status_code=409)
 
 
-@app.post("/api/texts/{text_id}/approve")
+@app.post("/api/texts/{text_id}/approve", dependencies=OWNER_ONLY)
 async def approve_text(text_id: str):
     """Approve one drafted text. It is sent once the consent check allows:
     at once, or when quiet hours end."""
@@ -1516,7 +1600,7 @@ async def approve_text(text_id: str):
     return {"success": True, "status": after.get("status"), "note": after.get("error") or "", "report": report}
 
 
-@app.post("/api/texts/{text_id}/reject")
+@app.post("/api/texts/{text_id}/reject", dependencies=OWNER_ONLY)
 async def reject_text(text_id: str):
     state = _state()
     await state.init_db()
@@ -1607,7 +1691,7 @@ async def answer_lead(lead_id: str, request: Request):
     return result if result["success"] else JSONResponse(result, status_code=409)
 
 
-@app.post("/api/leads/{lead_id}/dismiss")
+@app.post("/api/leads/{lead_id}/dismiss", dependencies=OWNER_ONLY)
 async def dismiss_lead(lead_id: str):
     """Set a lead aside: no answer will be drafted for it. A draft already
     in the Outbox is rejected there."""
@@ -1676,7 +1760,7 @@ async def add_mention_watch(request: Request):
     return result if result["success"] else JSONResponse(result, status_code=400)
 
 
-@app.post("/api/mentions/watches/{watch_id}")
+@app.post("/api/mentions/watches/{watch_id}", dependencies=OWNER_ONLY)
 async def change_mention_watch(watch_id: str, request: Request):
     """Turn one watched term on or off, or remove it: {"active": true|false}
     or {"remove": true}. What it already found stays."""
@@ -1737,7 +1821,7 @@ async def mention_to_lead(mention_id: str, request: Request):
     return result if result["success"] else JSONResponse(result, status_code=409)
 
 
-@app.post("/api/mentions/{mention_id}/status")
+@app.post("/api/mentions/{mention_id}/status", dependencies=OWNER_ONLY)
 async def mention_status(mention_id: str, request: Request):
     """Say what you did: {"status": "replied"|"skipped"|"noted"|"new"}."""
     from sellbird import mentions
@@ -1776,7 +1860,7 @@ async def get_social_playbook(key: str):
     return {**book, "active": book["key"] in await state.active_social_playbooks()}
 
 
-@app.post("/api/social/playbooks/{key}")
+@app.post("/api/social/playbooks/{key}", dependencies=OWNER_ONLY)
 async def switch_social_playbook(key: str, request: Request):
     """Turn a playbook on or off: {"active": true|false}."""
     from sellbird import social
@@ -1806,6 +1890,9 @@ async def act_on_social_post(post_id: str, action: str, request: Request):
     """approve (optionally {"body": your edit}), edit ({"body": ...}), skip,
     or posted ({"url": the link}). Only an approved post can be marked posted."""
     from sellbird import social
+    # Marking a post as posted is the one thing the agent may do here.
+    if action != "posted" and (refused := owner_refusal(request)) is not None:
+        return refused
     body = await _json_body(request)
     state = _state()
     await state.init_db()
@@ -1822,7 +1909,7 @@ async def act_on_social_post(post_id: str, action: str, request: Request):
     return result if result["success"] else JSONResponse(result, status_code=409)
 
 
-@app.post("/api/consent")
+@app.post("/api/consent", dependencies=OWNER_ONLY)
 async def record_consent(request: Request):
     """Record a yes or a no: {"phone" or "prospect_id", "channel": "sms"|"call",
     "status": "granted"|"revoked", "source": "form", "evidence": "what they agreed to"}.
@@ -1882,7 +1969,7 @@ async def add_phone_block(request: Request):
     return {"success": True, "phone": number, "cancelled": cancelled}
 
 
-@app.post("/api/phone-blocks/remove")
+@app.post("/api/phone-blocks/remove", dependencies=OWNER_ONLY)
 async def remove_phone_block(request: Request):
     """Take a number you added off the list. One that replied STOP stays on it."""
     body = await _json_body(request)
@@ -1934,7 +2021,7 @@ async def get_events_api():
         return {"error": str(e)}
 
 
-@app.post("/api/events/test")
+@app.post("/api/events/test", dependencies=OWNER_ONLY)
 async def send_test_event():
     """Send one signed test.ping to every endpoint, now, and say how each
     answered. Nothing about a real person is in it."""
@@ -2064,7 +2151,7 @@ async def add_suppression_api(request: Request):
             "value": state.suppression_key(kind, value)}
 
 
-@app.post("/api/suppressions/{suppression_id}/remove")
+@app.post("/api/suppressions/{suppression_id}/remove", dependencies=OWNER_ONLY)
 async def remove_suppression_api(suppression_id: str):
     """Let Sellbird email them again. Yours alone: the agent can never call this."""
     state = _state()
@@ -2854,7 +2941,7 @@ async def set_sending_mode(request: Request):
     return out
 
 
-@app.post("/api/outbox/approve-all")
+@app.post("/api/outbox/approve-all", dependencies=OWNER_ONLY)
 async def outbox_approve_all():
     try:
         state = _state()
@@ -2866,7 +2953,7 @@ async def outbox_approve_all():
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
-@app.post("/api/outbox/{item_id}/approve")
+@app.post("/api/outbox/{item_id}/approve", dependencies=OWNER_ONLY)
 async def outbox_approve(item_id: str):
     try:
         state = _state()
@@ -2877,7 +2964,7 @@ async def outbox_approve(item_id: str):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
-@app.post("/api/outbox/{item_id}/edit")
+@app.post("/api/outbox/{item_id}/edit", dependencies=OWNER_ONLY)
 async def outbox_edit(item_id: str, request: Request):
     """Rewrite a draft awaiting review. Never approves it."""
     try:
@@ -3063,7 +3150,7 @@ def _refuse(message: str, code: int = 409):
     return JSONResponse({"success": False, "message": message}, status_code=code)
 
 
-@app.post("/api/prospects/{prospect_id}/sent")
+@app.post("/api/prospects/{prospect_id}/sent", dependencies=OWNER_ONLY)
 async def mark_prospect_sent(prospect_id: str, request: Request):
     """The user sent this email by hand (e.g. from Gmail): record it, or undo it."""
     from sellbird.state import HAND_SENT_REASON, MANUAL_SEND_KEY
@@ -3140,7 +3227,7 @@ async def mark_prospect_sent(prospect_id: str, request: Request):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
-@app.post("/api/outbox/{item_id}/reject")
+@app.post("/api/outbox/{item_id}/reject", dependencies=OWNER_ONLY)
 async def outbox_reject(item_id: str):
     try:
         state = _state()
@@ -3277,7 +3364,7 @@ async def get_opt_out(prospect_id: str):
     return out
 
 
-@app.post("/api/prospects/{prospect_id}/opt-out/undo")
+@app.post("/api/prospects/{prospect_id}/opt-out/undo", dependencies=OWNER_ONLY)
 async def undo_opt_out(prospect_id: str, request: Request):
     """The owner says this opt-out was a mistake. Needs {"confirm": true}."""
     try:
@@ -3399,7 +3486,7 @@ async def _awaiting_reply() -> list[dict]:
     return sorted(waiting.values(), key=lambda r: r.get("updated_at") or "", reverse=True)
 
 
-@app.post("/api/conversations/{convo_id}/status")
+@app.post("/api/conversations/{convo_id}/status", dependencies=OWNER_ONLY)
 async def set_conversation_status(convo_id: str, request: Request):
     """Close a conversation, or hand one Sellbird escalated back to it.
 
@@ -3789,7 +3876,7 @@ async def estimate_discovery(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/api/discover/run")
+@app.post("/api/discover/run", dependencies=OWNER_ONLY)
 async def start_discovery(request: Request):
     """Kick off a run in the background and hand back immediately.
 
@@ -3852,7 +3939,7 @@ async def start_discovery(request: Request):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
-@app.post("/api/profile/run")
+@app.post("/api/profile/run", dependencies=OWNER_ONLY)
 async def start_profile():
     """Read the websites of everything discovered but not yet looked at.
 
@@ -3927,7 +4014,7 @@ async def _scalar(sql: str, params: tuple = ()) -> int:
 
 
 async def _first(sql: str, params: tuple = (), key: str = "t"):
-    """First row's `key`, or None — query_db returns [] on any DB problem."""
+    """First row's `key`, or None when there is no row (a database problem raises)."""
     rows = await query_db(sql, params)
     return rows[0].get(key) if rows else None
 
@@ -4422,7 +4509,7 @@ async def get_signals():
         return {"error": str(e), "groups": [], "summary": {}}
 
 
-@app.post("/api/signals/status")
+@app.post("/api/signals/status", dependencies=OWNER_ONLY)
 async def set_signals_status(request: Request):
     """Confirm or reject one signal, or a whole category at once."""
     try:

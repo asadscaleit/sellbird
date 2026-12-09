@@ -294,7 +294,8 @@ async def test_siteground_challenge_is_reported_as_challenged_without_retrying(m
     base, resp = await scout._resolve_base_url("challengedroofing.test", retries=3)
     assert (base, resp) == ("", None)
     assert scout.challenged("challengedroofing.test")
-    assert calls == ["https://challengedroofing.test"]   # one request, no retry loop
+    # One request, no retry loop: the bot wall answers robots.txt, so the site is left alone
+    assert calls == ["https://challengedroofing.test/robots.txt"]
     assert await scout._scrape_team_page("challengedroofing.test") == []
 
 

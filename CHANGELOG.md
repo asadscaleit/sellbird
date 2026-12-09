@@ -7,7 +7,31 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Security
+
+- **SMTP is never sent in the clear.** STARTTLS was requested only on port 587 and implicit TLS only on 465, so on any other port (25, 2525, 8025, ...) the mailbox password and the mail went out unencrypted. `SMTP_SECURITY` (`auto`, `starttls`, `ssl`, `none`) now decides: `auto` uses TLS on 465 and requires STARTTLS everywhere else, and `none` is accepted only for a server on this machine. IMAP also used Python's default context, which does not verify the server's certificate; it now does, and has a connect timeout.
+- **A browser pane the agent opened can no longer approve.** The agent's key may ask for a pane sign-in link and open it with a plain request, and that pane could approve or edit the Outbox and change keys and settings, which the agent's own key can't. A pane is now held to the agent's own reach: it reads everything and writes only what the agent may, plus a few things that can only make Sellbird safer (switch the agent off, pause, stop, go back to approval). Approve, edit, reject, mark sent, `.env` settings and keys, inbox connect/remove/resume, suppression removal, consent, starting and running anything are your own dashboard sign-in alone, and a new write route is owner-only until someone decides otherwise (`sellbird/owner_only.py`, with a test that reads the route table). A pane's changes and refusals are listed under Your agent as "Browser pane". Settings changes are logged by key name, never value.
+- **Credential files are private from the moment they exist.** The Gmail and Microsoft tokens, LinkedIn cookies and the setup wizard's `.env` were written and then `chmod`ed, leaving the umask's mode for a moment and a partial file on a crash. They are now created owner-only and replaced atomically; files an older version wrote loose are tightened on load.
+
+### Changed (read before upgrading)
+
+- **Browser panes can't approve** (above). If you approved from the side panel of Claude desktop or Codex, open the link from `sellbird dashboard --url` in your own browser.
+- **Cold email waits for a postal address.** With `compliance.postal_address` blank, cold email is held "for your review" with the reason, instead of going out with a warning. Set the address, or `compliance.require_postal_address: false` to keep the old behaviour. Replies are never held.
+- **Searching goes through an API.** Scout no longer falls back to reading DuckDuckGo, Bing and Google result pages (their terms forbid automated queries). Add a free TinyFish key or a Serper key; with neither, the log and Activity say so once. `scout.allow_html_search_fallback: true` brings the old fallback back.
+- **Websites are read as "Sellbird" and robots.txt is respected.** The rotating browser user-agents are gone. Pages a site's `robots.txt` disallows for Sellbird are skipped and logged, a `Crawl-delay` is waited out, and a site whose `robots.txt` returns a server error is left alone for 30 minutes (RFC 9309). Some sites may serve less to a non-browser agent. `crawl.respect_robots`, `crawl.user_agent` and `crawl.max_crawl_delay` change it.
+- **SMTP on a port other than 465 requires STARTTLS** (above); a server with no TLS must be on this machine and use `SMTP_SECURITY=none`.
+- **A failing database is an error.** `query_db()` returned `[]` for every failure; it now returns `[]` only when there is nothing to read yet and otherwise the API answers `database_unavailable` (HTTP 500) and the page says so.
+- Development dependencies move to pytest 9.x and pytest-asyncio 1.x (pytest through 9.0.2 trusts a predictable `/tmp/pytest-of-<user>` directory, GHSA-6w46-j5rx-g56g).
+
+### Added
+
+- **Cold email carries `List-Unsubscribe`** (a mailto back to the sending inbox) from Gmail and SMTP inboxes, and a message whose only words are an opt-out in its subject, which is what a mail client's Unsubscribe button sends, is now handled as one. Before, the Handler skipped every message with an empty body. A request to stop from an address with no prospect (a forwarding alias) suppresses that address and appears in Activity as `opt_out_unmatched`. `compliance.list_unsubscribe: false` turns the header off.
+- **People pages.** `GET /api/prospects` takes `limit`, `offset`, `q` and `stage` and returns `X-Total-Count`; the default is unchanged (newest 200, a bare list). The People screen loads more on request, and its search reaches everyone.
+- **Locked, audited dependencies.** `requirements.lock` and `requirements-dev.lock` (hashes, generated with `uv pip compile`), used by the Docker build; Ruff (syntax, pyflakes, bandit rules) and `pip-audit` in a new `quality` workflow, also weekly; Dependabot for pip, Actions and Docker.
+- `.env.example` documents `SMTP_SECURITY` and the Twilio variables, and a test keeps it in step with the code.
+
 ### Fixed
+
 
 - **An SMTP inbox that can't log in to IMAP holds sending instead of reading
   as empty.** A refused IMAP login (a Gmail account that wants an app

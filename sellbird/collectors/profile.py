@@ -15,12 +15,13 @@ from html import unescape as html_unescape
 import random
 import re
 import unicodedata
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from sellbird.public_http import public_http_client
+from sellbird.robots import Fetched, RobotsPolicy, default_user_agent
 from sellbird.startups import funding_text
 
 from sellbird.collectors.ats import detect_board, matching_roles, read_board, role_keywords
@@ -32,12 +33,6 @@ from sellbird.collectors.discover import (
 logger = logging.getLogger("sellbird.collectors.profile")
 
 TIMEOUT = httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0)
-USER_AGENTS = [
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-]
 
 # ── Agency detection ──────────────────────────────────────────────────
 # Links that appear in footers but are never the site's agency. Matched as
@@ -848,8 +843,11 @@ class ProfileCollector:
     """
 
     def __init__(self, state, confirmed: set[str] | None = None, timeout: float = 12.0,
-                 role_keywords: list[str] | None = None):
+                 role_keywords: list[str] | None = None, crawl=None):
         self.state = state
+        # sellbird.yaml `crawl:` (CrawlConfig); None means its defaults: honest
+        # user-agent, robots.txt respected.
+        self.crawl = crawl
         self.confirmed = confirmed if confirmed is not None else set()
         self.timeout = timeout
         # icp.hiring_signals (or icp.titles): which open roles are worth a row.
@@ -859,23 +857,50 @@ class ProfileCollector:
         # Hosts that answered with a bot challenge (SiteGround's 202,
         # Cloudflare's "Just a moment...") rather than a page.
         self.challenged: set[str] = set()
+        # Hosts whose robots.txt kept us off a page (see sellbird.robots).
+        self.robots_blocked: set[str] = set()
+        self._robots: RobotsPolicy | None = None
 
     def wants(self, code: str) -> bool:
         return code in self.confirmed
 
     async def __aenter__(self):
+        from sellbird.config import CrawlConfig
+        crawl = self.crawl if self.crawl is not None else CrawlConfig()
         self._client = public_http_client(
             timeout=TIMEOUT,
-            headers={"User-Agent": random.choice(USER_AGENTS),
+            # Who is reading: the tool, honestly, unless the operator set their own.
+            headers={"User-Agent": crawl.user_agent or default_user_agent(),
                      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
         )
+        self._robots = RobotsPolicy(self._robots_fetch, enabled=crawl.respect_robots,
+                                    max_crawl_delay=crawl.max_crawl_delay)
         return self
+
+    async def _robots_fetch(self, url: str) -> Fetched:
+        """One site's robots.txt, through the same network boundary as its pages."""
+        try:
+            resp = await self._client.get(url)
+        except (httpx.HTTPError, ValueError) as e:
+            logger.debug(f"robots.txt fetch failed {url}: {e}")
+            return Fetched(None)
+        if resp.status_code in (200, 202, 403, 429, 503) and looks_like_challenge(
+                resp.text or "", resp.status_code):
+            # A bot wall in front of robots.txt: challenged, not unreachable.
+            self.challenged.add(urlparse(url).netloc.lower().removeprefix("www."))
+            return Fetched(None)
+        return Fetched(resp.status_code, resp.text if resp.status_code == 200 else "")
 
     async def __aexit__(self, *exc):
         if self._client:
             await self._client.aclose()
 
     async def _get(self, url: str) -> str:
+        robots = getattr(self, "_robots", None)
+        if robots is not None and not await robots.permit(url):
+            self.__dict__.setdefault("robots_blocked", set()).add(
+                urlparse(url).netloc.lower().removeprefix("www."))
+            return ""
         try:
             resp = await self._client.get(url)
         except (httpx.HTTPError, ValueError) as e:
@@ -1153,6 +1178,9 @@ class ProfileCollector:
             # A failure IS an observation — silent failures look like clean results.
             if domain in self.challenged:
                 logger.info(f"profile: {domain} answered with a bot challenge (challenged, not unreachable)")
+            elif domain in self.robots_blocked:
+                logger.info(f"profile: {domain} not read: its robots.txt disallows it for Sellbird "
+                            "(left alone, not unreachable)")
             else:
                 logger.info(f"profile: {domain} unreachable")
             return obs
@@ -1377,7 +1405,8 @@ async def profile_companies(state, companies: list[dict], config=None) -> tuple[
     run_id = await state.start_run("profile", provider="http")
     try:
         keywords = role_keywords(getattr(config, "icp", None))
-        async with ProfileCollector(state, confirmed, role_keywords=keywords) as collector:
+        async with ProfileCollector(state, confirmed, role_keywords=keywords,
+                                    crawl=getattr(config, "crawl", None)) as collector:
             n = await collector.run(companies, run_id=run_id)
         await state.finish_run(run_id, records=n, cost_usd=0.0)
         return n, run_id

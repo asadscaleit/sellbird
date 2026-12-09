@@ -19,6 +19,7 @@ from sellbird.state import StateManager
 logger = logging.getLogger("sellbird.setup")
 
 from sellbird.paths import PROJECT_ROOT
+from sellbird.secure_files import write_private_file
 from sellbird.textio import read_user_text
 ENV_FILE = PROJECT_ROOT / ".env"
 ENV_EXAMPLE = PROJECT_ROOT / ".env.example"
@@ -244,7 +245,7 @@ class SetupWizard:
 
     async def run(self):
         """Run the full interactive setup."""
-        print(f"""
+        print("""
 ╔══════════════════════════════════════════════════════════╗
 ║                                                          ║
 ║   Sellbird Setup Wizard                                  ║
@@ -860,11 +861,8 @@ class SetupWizard:
                 merged[key] = value
 
         lines = [f"{key}={value}" for key, value in merged.items()]
-        ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            ENV_FILE.chmod(0o600)  # credentials — owner read/write only
-        except OSError:
-            pass
+        # Credentials: owner-only from the moment the file exists, replaced atomically.
+        write_private_file(ENV_FILE, "\n".join(lines) + "\n")
         logger.info(f"Wrote {ENV_FILE}")
 
     def _write_config(self):
@@ -917,7 +915,7 @@ class SetupWizard:
 
     async def _print_summary(self):
         """Print final summary and next steps."""
-        print(f"""
+        print("""
 ╔══════════════════════════════════════════════════════════╗
 ║                                                          ║
 ║   Setup Complete!                                        ║

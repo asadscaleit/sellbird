@@ -16,6 +16,9 @@ channels:
   email:      { provider: gmail | microsoft | smtp | instantly, max_daily_sends, per_inbox_daily_cap,
                 require_approval, send_to_risky, min_write_score, max_bounce_rate, follow_ups, warmup, send_window, signature }
 usage:        { max_daily_claude_percent, heartbeat_interval_minutes, quiet_hours }
+compliance:   { postal_address, require_postal_address, list_unsubscribe, opt_out_line, do_not_contact, precleared }
+crawl:        { respect_robots, user_agent, max_crawl_delay }   # how websites are read (see below)
+scout:        { allow_html_search_fallback }                    # false: search through an API only
 brain:        { provider: claude | codex, model, reasoning_effort }   # optional; claude by default
 writer:       { humanizer, site_facts, require_tip }   # optional; humanizer true adds one editing pass per batch using ~/.claude/skills/humanizer/SKILL.md
               # site_facts (default true): the Writer sees what the free homepage signals found (no structured data,
@@ -28,6 +31,14 @@ writer:       { humanizer, site_facts, require_tip }   # optional; humanizer tru
               # them as "Nothing to write about yet"; `sellbird retry-writes --no-tip` puts them back in line.
               # email_rules: your own markdown rules for the emails' shape (see The skills library)
 ```
+
+**Mail security.** `SMTP_SECURITY` in `.env` (`auto`, `starttls`, `ssl`, `none`) controls how the mailbox password and mail travel. `auto` uses implicit TLS on port 465 and requires STARTTLS on every other port, so a server that doesn't offer it fails the send instead of getting the password in the clear. `none` is accepted only for a server on this machine. IMAP always uses TLS with certificate checking.
+
+**Cold-email compliance.** `compliance.require_postal_address` (default true) holds cold email in the Outbox, "held for your review", until `compliance.postal_address` is set, because CAN-SPAM requires it in every cold email; replies are never held, and `false` goes back to sending with a warning. `compliance.list_unsubscribe` (default true) adds a `List-Unsubscribe` header, a mailto back to the sending inbox, to cold email from inboxes that can carry headers (Gmail and SMTP; Microsoft 365 sends without). Gmail, Outlook and Apple Mail show it as an Unsubscribe button, and Sellbird reads that message as an opt-out. A request to stop from an address that is no prospect's (a forwarding alias) suppresses that address and is listed in Activity as `opt_out_unmatched`.
+
+**How websites are read.** Sellbird reads a company's own public pages (home, team, about, careers) as `Sellbird/<version> (open-source sales agent; +<project url>)`, and only the pages its `robots.txt` allows for Sellbird (RFC 9309: the group naming Sellbird beats `*`, the longest matching rule wins, `Crawl-delay` is waited out up to `crawl.max_crawl_delay` seconds). A site whose `robots.txt` can't be read (a server error) is left alone for 30 minutes; a missing file allows everything. A page that is skipped is logged, so a skipped site doesn't read as an empty one. `crawl.respect_robots: false` and a browser-like `crawl.user_agent` are possible and are on you. Search APIs (Serper, TinyFish) and job-board feeds are services, not crawling.
+
+**Searching.** The Scout searches through a search API: a free TinyFish key (`TINYFISH_API_KEY`) or Serper (`SERPER_API_KEY`). It doesn't read DuckDuckGo's, Bing's or Google's result pages, because their terms forbid automated queries. With no key it says so in the log and under Activity, once, instead of quietly finding nothing. `scout.allow_html_search_fallback: true` brings the old page-reading fallback back, asked for as a browser; that is on you.
 
 `min_write_score` (0-100, default 0) is the lowest Scout fit score the writer
 drafts for: a prospect below it keeps its deliverable address but gets no

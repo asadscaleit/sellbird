@@ -57,11 +57,15 @@ sellbird/
 ├── claude_runtime.py    # Isolated Claude CLI calls (safe mode, no tools, clean dir)
 ├── codex.py             # Isolated Codex subscription runtime
 ├── state.py             # SQLite schema, migrations, observations, cohorts
-├── signals.py           # the 23-signal catalog Sellbird proposes
+├── signals.py           # the 29-signal catalog Sellbird proposes
 ├── pipeline.py          # DISCOVER → PROFILE chaining
 ├── gate.py              # deterministic pre-send checks
 ├── dashboard.py         # FastAPI JSON API
 ├── dashboard_auth.py    # dashboard token, Host/Origin checks
+├── agent_policy.py      # what the agent's key and an agent-opened pane may call
+├── owner_only.py        # second lock: routes only you may call (approve, edit, keys, settings)
+├── secure_files.py      # credential files: created private, replaced atomically
+├── robots.py            # robots.txt (RFC 9309) for every website page Sellbird reads
 ├── collectors/
 │   ├── discover.py      # provider adapters, junk filtering, entity resolution
 │   └── profile.py       # the free HTTP profiler
@@ -71,7 +75,7 @@ sellbird/
 
 skills/                  # ← the sales knowledge. Editable Markdown.
 prompts/                 # ← agent system prompts. Also editable Markdown.
-tests/                   # 242 tests
+tests/                   # unit, integration, end-to-end and soak tests (offline: fake providers, mock transports)
 ```
 
 ---
